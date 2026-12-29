@@ -11,7 +11,7 @@
 # private fragment at build time; never commit it, and never share a
 # build that contains it.
 CONFIG_MUSE_UI_TEXT_TURN=y
-CONFIG_MUSE_TTS_URL="https://tts.example.com/tts"
+CONFIG_MUSE_TTS_URL=""
 CONFIG_MUSE_TTS_TOKEN=""
 CONFIG_MUSE_VOICE_NOTE_TOGGLE=y
 CONFIG_MUSE_XIAOBAI_TAP_CONVERSATION=y
