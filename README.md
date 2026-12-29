@@ -26,6 +26,19 @@ arrive together. Fork of Meta's muse-gadget-sdk; Xiaobai changes live on the
 `esp32/devices/sdkconfig.muse-xiaobai` (set your own TTS/photo gateway URLs
 and tokens in a private fragment — never commit them).
 
+
+## 繁體中文
+
+**M5Stack Stack-chan（小白）Muse 韌體** — 把 M5Stack Stack-chan K151（ESP32-S3）變成 Muse 裝置：點螢幕喚醒、台灣華語連續對話（繁體中文）、動畫表情與嘴型同步、頭部兩軸移動、鏡頭拍照（拍照時畫面凍結預覽）、紅外線遙控（Panasonic 冷氣協定＋學習，碼存 SD 卡）、聲音與字幕同步播放（結束旗標，講完馬上進下一輪）。本專案 fork 自 Meta 的 muse-gadget-sdk，小白改動在 `m5stack-stackchan` 分支。使用 ESP-IDF v6.0.3 建置，設定檔 `esp32/devices/sdkconfig.muse-xiaobai`；TTS／照片 gateway 的網址與 token 請填自己的私人設定，不要提交到 repo。
+
+## English
+
+**M5Stack Stack-chan (Xiaobai) Muse firmware** — turns the M5Stack Stack-chan K151 (ESP32-S3) into a Muse gadget: tap-to-talk continuous conversation in Taiwan Mandarin (Traditional Chinese), animated face with lip-sync, two-axis head movement, camera capture with focus gate, IR remote (Panasonic AC protocol + learning, codes stored on SD card), and sound.play with captions so voice and text arrive together (end-flag, next turn starts immediately). Fork of Meta's muse-gadget-sdk; Xiaobai changes live on the `m5stack-stackchan` branch. Build with ESP-IDF v6.0.3 using `esp32/devices/sdkconfig.muse-xiaobai`; set your own TTS/photo gateway URLs and tokens in a private fragment — never commit them.
+
+## 日本語
+
+**M5Stack Stack-chan（シャオバイ）Muse ファームウェア** — M5Stack Stack-chan K151（ESP32-S3）を Muse ガジェットにします：画面タップで起動、台湾華語（繁体字中国語）での連続会話、アニメーション表情とリップシンク、頭部2軸移動、カメラ撮影（撮影時は画面をフリーズしてプレビュー）、赤外線リモコン（Panasonic エアコンプロトコル＋学習、コードは SD カードに保存）、音声と字幕の同期再生（終了フラグで次のターンへ即移行）。Meta の muse-gadget-sdk のフォークで、シャオバイの変更は `m5stack-stackchan` ブランチにあります。ESP-IDF v6.0.3 でビルドし、設定は `esp32/devices/sdkconfig.muse-xiaobai` を使用。TTS／写真ゲートウェイの URL とトークンは各自のプライベート設定に入れ、repo にコミットしないでください。
+
 ---
 
 
