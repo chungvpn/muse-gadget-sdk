@@ -42,3 +42,11 @@ CONFIG_MUSE_REALTIME_VOICE_IDLE_S=30
 # flush pause during capture (xb_camera.c) widen its time window.
 # CONFIG_CAMERA_PSRAM_DMA is not set
 CONFIG_CAMERA_DMA_BUFFER_SIZE_MAX=8192
+
+# v2.24 internal RAM relief (upstream PR #967, merged 2026-12-28; same
+# four lines the Waveshare 2.06/2.16 boards use): task stacks and
+# allocations over 1 KB move to PSRAM. Internal heap was ~31 KB free.
+CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
+CONFIG_MUSE_STACKS_IN_PSRAM=y
+CONFIG_HOMEHUB_SETUP_TASKS_IN_PSRAM=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=1024
