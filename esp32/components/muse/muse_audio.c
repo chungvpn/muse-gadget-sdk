@@ -244,9 +244,19 @@ static void speech_chain_init(void)
     if (muse_board->speaker_dsp_hpf_hz > 0.0f) {
         muse_spk_dsp_set_default_hpf(muse_board->speaker_dsp_hpf_hz);
     }
-    muse_spk_dsp_config(NULL, &on, NULL);
-    ESP_LOGI(TAG, "speaker speech chain %s%s", on ? "on" : "off (>spk.dsp)",
-             s_chain ? "" : " (no memory: the device's sounds unchained)");
+    if (muse_board->speaker_dsp_makeup_db > 0.0f) {
+        muse_spk_dsp_set_default_makeup(muse_board->speaker_dsp_makeup_db);
+    }
+    muse_spk_dsp_cfg_t cfg;
+    muse_spk_dsp_config(&cfg, &on, NULL);
+    /* The effective settings, not just on/off: a saved >spk.dsp NVS blob
+     * overrides the board/default values, and this line is how that is
+     * told apart from the defaults on a device log. */
+    ESP_LOGI(TAG, "speaker speech chain %s%s (hpf %.0f Hz, thr %.0f dBFS, ratio %.0f, makeup %.0f dB, ceil %.0f dBFS)",
+             on ? "on" : "off (>spk.dsp)",
+             s_chain ? "" : " (no memory: the device's sounds unchained)",
+             (double)cfg.hpf_hz, (double)cfg.thr_db, (double)cfg.ratio,
+             (double)cfg.makeup_db, (double)cfg.ceil_db);
 }
 
 static esp_err_t read_input(size_t frames)

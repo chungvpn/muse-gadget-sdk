@@ -143,6 +143,11 @@ typedef struct {
      * 0 uses muse_spk_dsp_defaults()'s 700 Hz). Applied before NVS loads and
      * never persisted at boot, so a saved >spk.dsp record still wins. */
     float speaker_dsp_hpf_hz;
+    /* Optional in-memory makeup-gain default for speaker_speech_chain
+     * (dB; 0 uses muse_spk_dsp_defaults()'s +20 dB), for a board whose
+     * reply source is quiet and needs normalising closer to the limiter
+     * ceiling. Same NVS rule as speaker_dsp_hpf_hz. */
+    float speaker_dsp_makeup_db;
     int avatar_px;          /* optional avatar canvas size; 0 uses the UI default */
 
     /* Power rails, buses, expanders. Runs first. */

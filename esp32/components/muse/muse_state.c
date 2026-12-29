@@ -48,6 +48,10 @@ static volatile int64_t s_flash_start_us;   /* 0 = no reply flash */
 static volatile bool s_asleep;
 static uint32_t s_sleep_changes;   /* each s_asleep write (s_lock): publish_awake() checks it */
 static volatile bool s_own_turn;
+/* Capture focus gate (muse_state.h): s_lock guards all three. */
+static uint32_t s_capture_token, s_capture_seq;
+static int64_t s_capture_cmd_until_us;    /* watchdog for the command part */
+static int64_t s_capture_hold_until_us;   /* frozen-preview hold */
 
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 MUSE_CAPTION_BSS static char s_caption[MUSE_CAPTION_MAX];
@@ -98,6 +102,59 @@ void muse_state_set_own_turn(bool own)
 bool muse_state_own_turn(void)
 {
     return s_own_turn;
+}
+
+uint32_t muse_state_capture_begin(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    if (!++s_capture_seq) {
+        ++s_capture_seq;   /* 0 names no capture */
+    }
+    s_capture_token = s_capture_seq;
+    s_capture_cmd_until_us = esp_timer_get_time() + 30LL * 1000000;
+    s_capture_hold_until_us = 0;
+    uint32_t token = s_capture_token;
+    portEXIT_CRITICAL(&s_lock);
+    ESP_LOGI(TAG, "capture focus gate on (token %u)", (unsigned)token);
+    return token;
+}
+
+void muse_state_capture_hold(uint32_t token, uint32_t hold_ms)
+{
+    portENTER_CRITICAL(&s_lock);
+    if (token && token == s_capture_token) {
+        s_capture_hold_until_us = esp_timer_get_time() + (int64_t)hold_ms * 1000;
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
+
+void muse_state_capture_end(uint32_t token)
+{
+    portENTER_CRITICAL(&s_lock);
+    if (token && token == s_capture_token) {
+        s_capture_cmd_until_us = 0;   /* preview hold, if any, still runs */
+        if (s_capture_hold_until_us <= esp_timer_get_time()) {
+            s_capture_token = 0;
+            s_capture_hold_until_us = 0;
+        }
+    }
+    portEXIT_CRITICAL(&s_lock);
+    ESP_LOGI(TAG, "capture focus gate command done (token %u)", (unsigned)token);
+}
+
+bool muse_state_capture_active(void)
+{
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_lock);
+    bool active = s_capture_token &&
+                  (now < s_capture_cmd_until_us || now < s_capture_hold_until_us);
+    if (s_capture_token && !active) {
+        s_capture_token = 0;   /* watchdog / hold expiry: gate lapses */
+        s_capture_cmd_until_us = 0;
+        s_capture_hold_until_us = 0;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return active;
 }
 
 void muse_state_set_mode(muse_mode_t mode)

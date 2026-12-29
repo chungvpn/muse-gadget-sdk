@@ -29,6 +29,9 @@ void muse_glue_start(void);
 bool muse_glue_talk_key_only(void);
 // From app_run(): NVS and identity are up, so Muse can start its UI.
 void muse_glue_storage_ready(void);
+// From app_run(): wait (bounded) for Muse's UI to be up before Wi-Fi/BLE
+// take and fragment internal RAM (Xiaobai v2.4).
+void muse_glue_wait_ui_ready(int timeout_ms);
 // From app_run(): boot Wi-Fi/VM connect is done; Muse may drive the radios.
 void muse_glue_link_ready(void);
 // The LED backend for Muse builds: Link's status, shown on the display.

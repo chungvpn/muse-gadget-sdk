@@ -21,13 +21,13 @@
 
 /* The gestures, in steps and milliseconds. */
 #define NOD_DIP        38     /* ~12 degrees down and back */
-#define NOD_PERIOD     700
+#define NOD_PERIOD     1400   /* xiaobai v2: half speed, same amplitude (Mason 2026-12-27) */
 #define SHAKE_SWING    64     /* ~20 degrees each way */
-#define SHAKE_PERIOD   900
+#define SHAKE_PERIOD   1800
 #define AROUND_SWING   144    /* ~45 degrees each way */
 #define AROUND_LIFT    19     /* ~6 degrees up at either side */
-#define AROUND_PERIOD  3600
-#define RAMP_MS        300    /* a gesture eases from where it starts onto its centre, and back at its end */
+#define AROUND_PERIOD  7200
+#define RAMP_MS        600    /* a gesture eases from where it starts onto its centre, and back at its end */
 
 static const float TWO_PI = 6.28318531f;
 

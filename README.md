@@ -14,6 +14,22 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -->
 
+# M5Stack Stack-chan — Muse Gadget Firmware (Xiaobai)
+
+Firmware for the **M5Stack Stack-chan (K151, ESP32-S3)** that turns it into a
+Muse gadget: tap-to-talk continuous conversation in Traditional Chinese
+(Taiwan Mandarin), animated face with lip-sync, two-axis head movement,
+camera capture with focus gate, IR remote (Panasonic AC protocol + learning,
+codes stored on SD card), and sound.play with captions so voice and text
+arrive together. Fork of Meta's muse-gadget-sdk; Xiaobai changes live on the
+`m5stack-stackchan` branch. Build with ESP-IDF v6.0.3 using
+`esp32/devices/sdkconfig.muse-xiaobai` (set your own TTS/photo gateway URLs
+and tokens in a private fragment — never commit them).
+
+---
+
+
+
 # Muse Gadgets
 
 <p align="center">

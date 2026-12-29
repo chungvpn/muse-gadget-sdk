@@ -2486,10 +2486,11 @@ static char *build_register_json(void) {
     {
         cJSON *sound_required = cJSON_CreateObject();
         cJSON_AddItemToObject(sound_required, "path", string_param("e.g. workspace/chime.mp3"));
+        cJSON *sound_optional = cJSON_CreateObject();
+        cJSON_AddItemToObject(sound_optional, "caption", string_param("Optional caption shown on screen"));
         add_command(commands, "sound.play",
-                    "Plays an MP3 saved on this VM on the speaker (16 MB, 600 s max). Chat audio doesn't play here: "
-                    "use it for audio you send. Success means queued.",
-                    sound_required, nullptr);
+                    "Plays an MP3 saved on this VM on the speaker (max 512 KB, cut at 30 s). Success means queued.",
+                    sound_required, sound_optional);
         cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, "sound.play"), "timeout_ms", 60000);
     }
 #endif
@@ -2613,6 +2614,76 @@ static char *build_register_json(void) {
                 "Light Stack-Chan's LEDs (two strips on its head) in one colour, then they go "
                 "back to its own status colours.",
                 light_required, light_optional);
+    /* Xiaobai v2.5: declare the camera/IR handlers (main/app.c
+     * xiaobai_command) so the agent can see them. Terse: 8 KB total. */
+    {
+        cJSON *cam_optional = cJSON_CreateObject();
+        cJSON_AddItemToObject(cam_optional, "resolution", string_param("qvga (default), cif or vga."));
+        cJSON_AddItemToObject(cam_optional, "quality", int_param("JPEG quality, default 12."));
+        add_command(commands, "camera.capture",
+                    "One still JPEG from Xiaobai's camera, saved by photo gateway; returns path+sha256. Only when invoked.",
+                    nullptr, cam_optional);
+        cJSON_AddNumberToObject(
+            cJSON_GetObjectItem(commands, "camera.capture"), "timeout_ms", 30000);
+        add_command(commands, "ir.list",
+                    "List learned IR codes (device/action pairs).",
+                    nullptr, nullptr);
+        auto ir_required = []() {
+            cJSON *r = cJSON_CreateObject();
+            cJSON_AddItemToObject(r, "device", string_param(nullptr));
+            cJSON_AddItemToObject(r, "action", string_param(nullptr));
+            return r;
+        };
+        cJSON *send_optional = cJSON_CreateObject();
+        cJSON_AddItemToObject(send_optional, "repeat", int_param("1-3, default 1."));
+        add_command(commands, "ir.send",
+                    "Send a learned IR code by exact device/action; unlearned is refused, never guessed.",
+                    ir_required(), send_optional);
+        cJSON *learn_optional = cJSON_CreateObject();
+        cJSON_AddItemToObject(learn_optional, "timeout_s", int_param("Wait per press, default 10."));
+        cJSON_AddItemToObject(learn_optional, "presses",
+            int_param("2 default match twice; 1 single frame (AC on/off differ, learn separately)."));
+        cJSON *ow = cJSON_CreateObject();
+        cJSON_AddStringToObject(ow, "type", "boolean");
+        cJSON_AddItemToObject(learn_optional, "overwrite", ow);
+        add_command(commands, "ir.learn",
+                    "Learn one IR code from a remote pointed at Xiaobai, stored as device/action.",
+                    ir_required(), learn_optional);
+        cJSON_AddNumberToObject(
+            cJSON_GetObjectItem(commands, "ir.learn"), "timeout_ms", 130000);
+        add_command(commands, "sd.list",
+                    "SD card status + IR codes stored on SD (device/action).",
+                    nullptr, nullptr);
+        {
+            cJSON *imp_optional = cJSON_CreateObject();
+            cJSON_AddItemToObject(imp_optional, "state_hex", string_param("Panasonic 27B state, 54 hex."));
+            cJSON_AddItemToObject(imp_optional, "durations", string_param("Raw us csv, instead of state_hex."));
+            cJSON_AddItemToObject(imp_optional, "carrier_hz", int_param("Default 36700/38000."));
+            cJSON *ow3 = cJSON_CreateObject();
+            cJSON_AddStringToObject(ow3, "type", "boolean");
+            cJSON_AddItemToObject(imp_optional, "overwrite", ow3);
+            add_command(commands, "ir.import",
+                        "Import found IR code as device/action, stored NVS+SD; ir.send emits it.",
+                        ir_required(), imp_optional);
+        }
+        {
+            cJSON *pana_optional = cJSON_CreateObject();
+            cJSON *pw = cJSON_CreateObject();
+            cJSON_AddStringToObject(pw, "type", "boolean");
+            cJSON_AddItemToObject(pana_optional, "power", pw);
+            cJSON_AddItemToObject(pana_optional, "temp", int_param("16-30, default 26."));
+            cJSON_AddItemToObject(pana_optional, "mode", string_param("auto/dry/cool(default)/heat/fan."));
+            cJSON_AddItemToObject(pana_optional, "fan", string_param("auto(default)/low/med/high."));
+            cJSON_AddItemToObject(pana_optional, "swing_v", int_param("1-5 or 15=auto(default)."));
+            cJSON_AddItemToObject(pana_optional, "repeat", int_param("1-3, default 2."));
+            add_command(commands, "ir.panasonic",
+                        "Send generated Panasonic AC frame. Learned power_on/off is exact path.",
+                        nullptr, pana_optional);
+        }
+        add_command(commands, "ir.delete",
+                    "Delete one learned IR code (device/action). Confirm with the user first.",
+                    ir_required(), nullptr);
+    }
 #endif
 
 #if CONFIG_HOMEHUB_BLE_COMMANDS

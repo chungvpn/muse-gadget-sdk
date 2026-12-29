@@ -77,6 +77,19 @@ muse_mode_t muse_state_mode(float *secs_in_mode);
 void muse_state_set_own_turn(bool own);
 bool muse_state_own_turn(void);
 
+/* Xiaobai v2.15 capture focus gate: while a camera.capture command runs
+ * (and for a short frozen-preview hold after it), head motion, face
+ * animation and spoken replies pause/defer so the device does one thing
+ * at a time (Mason 2026-12-28: head kept moving and it tried to reply
+ * while photographing). begin returns a token; end(token) releases the
+ * command part, a preview hold set with hold_ms keeps the gate until it
+ * expires. A 30 s watchdog in active() means a wedged capture can never
+ * mute/freeze the device for good. Any task. */
+uint32_t muse_state_capture_begin(void);
+void muse_state_capture_hold(uint32_t token, uint32_t hold_ms);
+void muse_state_capture_end(uint32_t token);
+bool muse_state_capture_active(void);
+
 /* Live audio level (mic while listening, playback while speaking), 0..1. */
 void muse_state_set_level(float level);
 float muse_state_level(void);

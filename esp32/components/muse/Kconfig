@@ -309,7 +309,7 @@ menu "Muse"
             depends on IDF_TARGET_ESP32S3
 
         config MUSE_BOARD_M5STACK_CORE2
-            bool "M5Stack Core2 v1.0 or v1.1 (ESP32, touch LCD, touch-strip talk)"
+            bool "M5Stack Core2 v1.0 (ESP32, touch LCD, touch-strip talk)"
             depends on IDF_TARGET_ESP32
         config MUSE_BOARD_FNK0104B
             bool "Freenove FNK0104B (ESP32-S3, 240x320 touch LCD, ES8311 speaker and mic)"
@@ -922,6 +922,75 @@ menu "Muse"
             them. Needs PSRAM. Without it, voice notes go over Home Link's own
             session to its paired VM and replies are shown as text.
 
+    config MUSE_TTS_URL
+        string "External TTS endpoint for spoken replies (empty = text only)"
+        depends on MUSE_VOICE_SESSION
+        default ""
+        help
+            Xiaobai: POST {"text": ...} here and play the MP3 it returns,
+            through the muse_tts.h provider in muse_tts_edgetts.c. Empty
+            keeps the stock silent captions.
+
+    config MUSE_TTS_TOKEN
+        string "Bearer token for the external TTS endpoint"
+        depends on MUSE_VOICE_SESSION
+        default ""
+        help
+            Sent as "Authorization: Bearer <token>" when non-empty. A build
+            with a token in it must not be shared.
+
+    config MUSE_XIAOBAI_ASR_URL
+        string "Taiwan Mandarin ASR gateway URL (empty = stock voice note)"
+        depends on MUSE_VOICE_SESSION
+        default ""
+        help
+            Xiaobai v2.5: POST the recorded 16 kHz s16le PCM here
+            (Bearer token below) and send the returned Traditional
+            Chinese text as a spoken text turn, instead of streaming
+            the voice note to Muse for transcription. Empty keeps the
+            stock voice-note path (and logs that it did).
+
+    config MUSE_XIAOBAI_ASR_TOKEN
+        string "Bearer token for the ASR gateway"
+        depends on MUSE_VOICE_SESSION
+        default ""
+        help
+            Sent as "Authorization: Bearer <token>" when non-empty.
+            Private: fill from a fragment outside the repo, never
+            commit it, never share a build that contains it.
+
+    config MUSE_XIAOBAI_PHOTO_URL
+        string "Photo gateway URL for camera.capture (empty = upload disabled, error returned)"
+        depends on MUSE_VOICE_SESSION
+        default ""
+        help
+            Xiaobai v2.11: camera.capture POSTs the JPEG binary here
+            (Content-Type image/jpeg, Bearer token below, X-Width/
+            X-Height headers). The gateway saves the file and returns
+            JSON {path, bytes, sha256}; that JSON is the command
+            result. No base64 is ever returned. Empty or upload
+            failure returns an error, never a base64 fallback.
+
+    config MUSE_XIAOBAI_PHOTO_TOKEN
+        string "Bearer token for the photo gateway"
+        depends on MUSE_VOICE_SESSION
+        default ""
+        help
+            Sent as "Authorization: Bearer <token>" when non-empty.
+            Private: fill from a fragment outside the repo, never
+            commit it, never share a build that contains it.
+
+    config MUSE_UI_TEXT_TURN
+        bool "On-screen text turns are spoken (Xiaobai)"
+        depends on MUSE_VOICE_SESSION
+        default n
+        help
+            Enables the WG1200-style ui_text turn (muse_chat_ui_text_turn)
+            on other boards, and speaks its reply through the TTS provider
+            instead of showing silent captions: the voice task drains the
+            reply audio like a voice note's. For programmatic triggers
+            (console, LINE) that should answer out loud.
+
     config MUSE_DICTATION_FIELD
         bool "Dictation into a text field"
         depends on MUSE_VOICE_SESSION
@@ -1015,6 +1084,20 @@ menu "Muse"
             Replies remain text unless a separate TTS integration is
             provided. Not available on the SenseCAP Watcher, whose wheel
             click sleeps, or on e-paper (FreeInk) boards.
+
+    config MUSE_XIAOBAI_TAP_CONVERSATION
+        bool "Xiaobai tap-to-talk continuous conversation"
+        depends on MUSE_VOICE_NOTE_TOGGLE
+        default n
+        help
+            A tap (screen face/mic or talk key) starts a conversation:
+            each utterance is a voice note ended by 1.5 s of silence
+            after speech (energy VAD), the reply plays, then listening
+            restarts by itself. 60 s without speech returns to standby;
+            another tap while listening ends the conversation; a tap
+            while a reply plays cuts it and listens again. Half-duplex
+            voice notes, not a realtime call: no voice-energy barge-in
+            while Muse speaks, each note capped at 15 s.
 
 if MUSE_REALTIME_VOICE
 

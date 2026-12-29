@@ -75,6 +75,14 @@ typedef struct {
  * must stay valid for the life of the program. */
 void muse_tts_set_provider(const muse_tts_provider_t *provider);
 
+/* Suppresses automatic TTS for the current turn and cancels any active TTS
+ * request immediately (used when Muse pushes cloud-synthesized audio via
+ * sound.play). Local timeout notices ("local-notice") are never suppressed.
+ * Safe to call from any task. */
+void muse_tts_suppress_turn(void);
+/* Clears suppression after pushed-audio failure, allowing device TTS again. */
+void muse_tts_unsuppress_turn(void);
+
 #ifdef __cplusplus
 }
 #endif

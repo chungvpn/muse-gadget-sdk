@@ -147,6 +147,9 @@ bool muse_voice_clip_pending(void);
 /* The stops for good so far (a talk press, a call starting, a client's capture, a mute): read as a sound is asked
  * for, and passed to muse_voice_request_clip() once it's ready. Any task. */
 uint32_t muse_voice_clip_drops(void);
+/* v2.22 end flag: Muse signals reply speech is finished; drain stops at once. */
+void muse_voice_reply_end(void);
+bool muse_voice_reply_started(void);
 /* Whether a clip's token (its session, say) is still current: checked before each chunk, so it must not block. */
 typedef bool (*muse_voice_clip_fence_t)(uint32_t token);
 typedef enum {
@@ -166,8 +169,10 @@ typedef enum {
  * (muse_voice_clip_drops() when it was asked for) refuses it, so a sound still downloading never plays after the
  * call or the turn. One queued once a call is under way waits the call out. Playing, it wakes a dark screen and
  * holds it lit until it ends, with the home's sound icon up (muse_voice_sound_playing). */
+/* caption: this clip IS the reply's speech (sound.play with a caption, v2.20);
+ * chat_reply() plays it inside the turn instead of leaving it pending. */
 muse_voice_clip_t muse_voice_request_clip(int16_t *pcm, size_t frames, unsigned owner, uint32_t drops,
-                                          muse_voice_clip_fence_t fence, uint32_t token);
+                                          muse_voice_clip_fence_t fence, uint32_t token, bool caption);
 #endif
 
 /*

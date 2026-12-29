@@ -290,6 +290,7 @@ static muse_spk_dsp_cfg_t s_cfg;
 static volatile bool s_cfg_init, s_enabled = true;
 static uint32_t s_gen = 2;
 static float s_default_hpf_hz;
+static float s_default_makeup_db;
 #ifdef ESP_PLATFORM
 static portMUX_TYPE s_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
 #define CFG_LOCK() portENTER_CRITICAL(&s_cfg_mux)
@@ -401,6 +402,15 @@ void muse_spk_dsp_set_default_hpf(float hpf_hz)
     }
 }
 
+void muse_spk_dsp_set_default_makeup(float makeup_db)
+{
+    if (makeup_db > 0.0f && makeup_db <= 30.0f) {
+        CFG_LOCK();
+        s_default_makeup_db = makeup_db;
+        CFG_UNLOCK();
+    }
+}
+
 static void cfg_ready(void)
 {
     if (!s_cfg_init) {
@@ -409,6 +419,9 @@ static void cfg_ready(void)
         muse_spk_dsp_defaults(&c);
         if (s_default_hpf_hz > 0.0f) {
             c.hpf_hz = s_default_hpf_hz;
+        }
+        if (s_default_makeup_db > 0.0f) {
+            c.makeup_db = s_default_makeup_db;
         }
         load(&c, &on);   /* outside the lock: NVS */
         CFG_LOCK();

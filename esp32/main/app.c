@@ -33,7 +33,7 @@
 #include "cJSON.h"
 
 #include "esp_heap_caps.h"
-#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+#if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA || CONFIG_MUSE_STACKCHAN_COMMANDS
 #include "freertos/idf_additions.h"
 #endif
 #include "esp_random.h"
@@ -141,6 +141,13 @@
 #endif
 #if CONFIG_MUSE_STACKCHAN_COMMANDS
 #include "boards/stackchan_commands.h"
+#include "xb_command.h"   /* xiaobai v2: camera.capture */
+#include "xb_camera.h"
+#include "xb_sd35.h"
+#include "muse_board.h"
+#include "muse_ui.h"   /* v2.15 frozen capture preview (muse_ui_image_draw) */
+#include "lvgl.h"
+#include "ir_cmd.h"       /* xiaobai v2: ir.send/ir.learn/ir.list/ir.delete */
 #endif
 #include "setup_boot.h"
 #if CONFIG_MUSE_ENABLED
@@ -5010,6 +5017,389 @@ static cJSON *wakeword_disable_command(void) {
 }
 #endif
 
+
+#if CONFIG_MUSE_STACKCHAN_COMMANDS
+/* Xiaobai v2 commands: camera.capture (GC0308, JPEG POSTed to photo gateway, path returned) and
+ * ir.* (named learned codes only). Lazy init on first use. */
+/* SD: Mason reinstalled the card 2026-12-28, IR codes mirror to
+ * /sdcard/xiaobai_ir/<device>/<action>.bin and send prefers SD.
+ * NO boot mount (v2 boot loop: SPI3 init before BSP aborted).
+ * Lazy mount on first ir.* command, long after display init, reusing
+ * the BSP bus under the display lock; mount failure is non-fatal
+ * (NVS-only). Camera save_to_sd stays disabled. */
+/* v2.15 capture focus: token of the capture on the worker task, so the
+ * preview callback can set its hold. Single-flight (s_xiaobai_busy). */
+static uint32_t s_xiaobai_capture_token;
+
+/* Frozen preview: nearest-neighbour the snapshot to the panel and show
+ * it ~3 s (muse_ui_image_hide_after), face underneath frozen by the
+ * capture gate. Pixels are RGB565 high byte first both sides
+ * (esp32-camera default big-endian; muse_ui_image_draw's contract).
+ * Row chunks keep the extra PSRAM at one row; muse_ui copies into its
+ * own full-panel buffer. */
+static bool xiaobai_capture_preview(const uint8_t *rgb565, int width, int height) {
+    int pw = 0, ph = 0;
+    if (!muse_ui_image_size(&pw, &ph) || pw <= 0 || ph <= 0 || pw > 640) {
+        return false;
+    }
+    uint8_t bytes[1280];   /* one panel row, RGB565 high byte first */
+    for (int y = 0; y < ph; y++) {
+        int sy = y * height / ph;
+        const uint8_t *src = rgb565 + (size_t)sy * width * 2;
+        for (int x = 0; x < pw; x++) {
+            int sx = x * width / pw;
+            bytes[x * 2] = src[sx * 2];
+            bytes[x * 2 + 1] = src[sx * 2 + 1];
+        }
+        if (!muse_ui_image_draw(0, y, pw, 1, (const uint16_t *)bytes)) {
+            /* Rows above are already in muse_ui's image buffer and may
+             * be on screen: take the half image down (frees the buffer)
+             * instead of leaving it up with no hide deadline. */
+            muse_ui_image_hide();
+            ESP_LOGW(TAG, "capture preview failed at row %d/%d, half image cleared",
+                     y, ph);
+            return false;
+        }
+    }
+    muse_ui_image_done();
+    muse_ui_image_hide_after(3000);
+    if (s_xiaobai_capture_token) {
+        muse_state_capture_hold(s_xiaobai_capture_token, 3000);
+        /* Capture + encode are done: release the 30 s command lock now so a
+         * slow HTTP upload cannot keep the whole robot frozen past preview. */
+        muse_state_capture_end(s_xiaobai_capture_token);
+    }
+    ESP_LOGI(TAG, "capture preview shown %dx%d -> panel %dx%d, 3 s",
+             width, height, pw, ph);
+    return true;
+}
+
+static esp_err_t xiaobai_camera_ensure_init(void) {
+    if (xb_camera_is_init()) return ESP_OK;
+    xb_camera_config_t cfg = { .sccb_i2c_port =
+#ifdef CONFIG_BSP_I2C_NUM
+        CONFIG_BSP_I2C_NUM
+#else
+        1
+#endif
+        /* v2.14: LVGL flush pause during capture (xb_camera holds
+         * the display lock across grab+snapshot). */
+        , .display_lock = muse_board ? muse_board->display_lock : NULL
+        , .display_unlock = muse_board ? muse_board->display_unlock : NULL
+        , .preview = xiaobai_capture_preview
+    };
+    esp_err_t err = xb_camera_init(&cfg);
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "xiaobai camera init: %s (0x%x)", esp_err_to_name(err), err);
+    return err;
+}
+static bool xiaobai_sd_flush_pause(void)
+{
+    return muse_board && muse_board->display_lock &&
+           muse_board->display_lock(3000);
+}
+static void xiaobai_sd_flush_resume(bool full_redraw)
+{
+    (void)full_redraw; /* face redraws every frame tick */
+    if (muse_board && muse_board->display_unlock)
+        muse_board->display_unlock();
+}
+static void xiaobai_sd_ensure(void)
+{
+    static bool hooks_set;
+    if (!hooks_set) {
+        xb_sd35_set_flush_hooks(xiaobai_sd_flush_pause,
+                                xiaobai_sd_flush_resume);
+        ir_sd_hooks_t hooks = {
+            .mounted = xb_sd35_is_mounted,
+            .mkdir = xb_sd35_mkdir,
+            .write_file = xb_sd35_write_file,
+            .read_file = xb_sd35_read_file,
+            .list_dir = xb_sd35_list_dir,
+            .remove_file = xb_sd35_remove_file,
+        };
+        ir_set_sd_hooks(&hooks);
+        hooks_set = true;
+    }
+    if (!xb_sd35_is_mounted()) {
+        xb_sd35_config_t cfg = {.host = SPI3_HOST, .sd_clock_khz = 4000};
+        esp_err_t err = xb_sd35_init_and_mount(&cfg, "/sdcard");
+        ESP_LOGI(TAG, "xiaobai SD lazy mount: %s", esp_err_to_name(err));
+    }
+}
+static cJSON *xiaobai_command(const char *command, cJSON *params) {
+    if (strcmp(command, "camera.capture") == 0) {
+        /* v2.15 focus gate first, before init: head held, face frozen,
+         * spoken reply deferred/paused until capture+upload finish
+         * and the 3 s preview hold expires. */
+        uint32_t gate = muse_state_capture_begin();
+        s_xiaobai_capture_token = gate;
+        esp_err_t init_err = xiaobai_camera_ensure_init();
+        if (init_err != ESP_OK) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "camera init failed: %s (0x%x)",
+                     esp_err_to_name(init_err), init_err);
+            { cJSON *_r = (command_error("unavailable", msg)); muse_state_capture_end(gate); s_xiaobai_capture_token = 0; return _r; }
+        }
+        char *in = params ? cJSON_PrintUnformatted(params) : NULL;
+        char *out = xb_command_camera_capture(in ? in : "{}");
+        free(in);
+        if (!out) { cJSON *_r = (command_error("failed", "camera capture failed")); muse_state_capture_end(gate); s_xiaobai_capture_token = 0; return _r; }
+        cJSON *inner = cJSON_Parse(out);
+        free(out);
+        if (!inner) { cJSON *_r = (command_error("failed", "camera result unparsable")); muse_state_capture_end(gate); s_xiaobai_capture_token = 0; return _r; }
+        /* Inner result carries its own ok/error: never re-wrap a failure
+         * as ok:true. Surface the inner error code unchanged. */
+        cJSON *inner_ok = cJSON_GetObjectItem(inner, "ok");
+        if (!cJSON_IsTrue(inner_ok)) {
+            cJSON *e = cJSON_GetObjectItem(inner, "error");
+            cJSON *d = cJSON_GetObjectItem(inner, "detail");
+            cJSON *err = command_error(
+                cJSON_IsString(e) ? e->valuestring : "camera_capture_failed",
+                cJSON_IsString(d) ? d->valuestring : "camera capture failed");
+            cJSON_Delete(inner);
+            { cJSON *_r = (err); muse_state_capture_end(gate); s_xiaobai_capture_token = 0; return _r; }
+        }
+        /* Device-side 256KB image cap (jpeg bytes), checked again here
+         * even though xb_command enforces it before base64. */
+        cJSON *bytes = cJSON_GetObjectItem(inner, "bytes");
+        if (!cJSON_IsNumber(bytes) || bytes->valuedouble > 256 * 1024) {
+            cJSON_Delete(inner);
+            { cJSON *_r = (command_error("IMAGE_TOO_LARGE",
+                                 "jpeg exceeds 256KB device cap")); muse_state_capture_end(gate); s_xiaobai_capture_token = 0; return _r; }
+        }
+        cJSON *result = cJSON_CreateObject();
+        cJSON_AddBoolToObject(result, "ok", true);
+        cJSON_AddItemToObject(result, "payload", inner);
+        { cJSON *_r = (result); muse_state_capture_end(gate); s_xiaobai_capture_token = 0; return _r; }
+    }
+    if (strncmp(command, "ir.", 3) == 0 || strncmp(command, "sd.", 3) == 0) {
+        static bool ir_ready;
+        xiaobai_sd_ensure();
+        if (!ir_ready) {
+            esp_err_t ir_err = ir_cmd_init();
+            ir_ready = ir_err == ESP_OK;
+            if (!ir_ready) {
+                char msg[96];
+                snprintf(msg, sizeof(msg), "IR init failed: %s (0x%x)",
+                         esp_err_to_name(ir_err), ir_err);
+                return command_error("unavailable", msg);
+            }
+        }
+        cJSON *dev = params ? cJSON_GetObjectItem(params, "device") : NULL;
+        cJSON *act = params ? cJSON_GetObjectItem(params, "action") : NULL;
+        const char *d = cJSON_IsString(dev) ? dev->valuestring : NULL;
+        const char *a = cJSON_IsString(act) ? act->valuestring : NULL;
+        cJSON *result = cJSON_CreateObject();
+        cJSON *payload = cJSON_CreateObject();
+        cJSON_AddBoolToObject(result, "ok", true);
+        cJSON_AddItemToObject(result, "payload", payload);
+        if (strcmp(command, "ir.list") == 0 || strcmp(command, "sd.list") == 0) {
+            char *buf = malloc(8192);
+            if (!buf) { cJSON_Delete(result); return command_error("out_of_memory", "ir list"); }
+            ir_list_json(buf, 8192);
+            cJSON *list = cJSON_Parse(buf);
+            free(buf);
+            cJSON_AddItemToObject(payload, "codes", list ? list : cJSON_CreateArray());
+            cJSON_AddBoolToObject(payload, "sd_mounted", xb_sd35_is_mounted());
+            return result;
+        }
+        ir_result_t r;
+        if (strcmp(command, "ir.panasonic") == 0) {
+            cJSON *pw = params ? cJSON_GetObjectItem(params, "power") : NULL;
+            cJSON *tp = params ? cJSON_GetObjectItem(params, "temp") : NULL;
+            cJSON *md = params ? cJSON_GetObjectItem(params, "mode") : NULL;
+            cJSON *fn = params ? cJSON_GetObjectItem(params, "fan") : NULL;
+            cJSON *sw = params ? cJSON_GetObjectItem(params, "swing_v") : NULL;
+            int mode = 3; /* cool */
+            if (cJSON_IsString(md)) {
+                if (strcmp(md->valuestring, "auto") == 0) mode = 0;
+                else if (strcmp(md->valuestring, "dry") == 0) mode = 2;
+                else if (strcmp(md->valuestring, "cool") == 0) mode = 3;
+                else if (strcmp(md->valuestring, "heat") == 0) mode = 4;
+                else if (strcmp(md->valuestring, "fan") == 0) mode = 6;
+                else mode = -1;
+            } else if (cJSON_IsNumber(md)) mode = md->valueint;
+            int fan = 0; /* auto */
+            if (cJSON_IsString(fn)) {
+                if (strcmp(fn->valuestring, "auto") == 0) fan = 0;
+                else if (strcmp(fn->valuestring, "low") == 0) fan = 1;
+                else if (strcmp(fn->valuestring, "med") == 0) fan = 2;
+                else if (strcmp(fn->valuestring, "high") == 0) fan = 3;
+                else fan = -1;
+            } else if (cJSON_IsNumber(fn)) fan = fn->valueint;
+            cJSON *rp = params ? cJSON_GetObjectItem(params, "repeat") : NULL;
+            r = ir_panasonic_send(cJSON_IsTrue(pw),
+                                  cJSON_IsNumber(tp) ? tp->valueint : 26,
+                                  mode, fan,
+                                  cJSON_IsNumber(sw) ? sw->valueint : 0xF,
+                                  cJSON_IsNumber(rp) ? rp->valueint : 2);
+        } else if (!d || !a) {
+            cJSON_Delete(result);
+            return command_error("missing_param", "device and action are required");
+        } else if (strcmp(command, "ir.send") == 0) {
+            char cand[512];
+            if (!ir_router_check(d, a, cand, sizeof(cand))) {
+                cJSON_AddBoolToObject(payload, "sent_ok", false);
+                cJSON_AddStringToObject(payload, "error", "router_rejected");
+                cJSON_AddStringToObject(payload, "message",
+                    "no exact learned code for device/action; not sent");
+                cJSON *cj = cJSON_Parse(cand);
+                cJSON_AddItemToObject(payload, "candidates",
+                                      cj ? cj : cJSON_CreateArray());
+                return result;
+            }
+            cJSON *rep = cJSON_GetObjectItem(params, "repeat");
+            r = ir_send(d, a, cJSON_IsNumber(rep) ? rep->valueint : 1);
+        } else if (strcmp(command, "ir.learn") == 0) {
+            cJSON *to = cJSON_GetObjectItem(params, "timeout_s");
+            cJSON *ow = cJSON_GetObjectItem(params, "overwrite");
+            /* presses: 2 (default, match twice) or 1 (stateful AC
+             * remote: on/off are different codes, learn separately).
+             * Anything else is refused, never silently defaulted. */
+            cJSON *pr = cJSON_GetObjectItem(params, "presses");
+            int presses = 2;
+            if (pr && !cJSON_IsNull(pr)) {
+                if (!cJSON_IsNumber(pr) ||
+                    (pr->valueint != 1 && pr->valueint != 2) ||
+                    pr->valuedouble != (double)pr->valueint) {
+                    cJSON_AddBoolToObject(payload, "sent_ok", false);
+                    cJSON_AddStringToObject(payload, "error", "router_rejected");
+                    cJSON_AddStringToObject(payload, "message",
+                        "presses must be 1 or 2");
+                    return result;
+                }
+                presses = pr->valueint;
+            }
+            r = ir_learn(d, a, cJSON_IsNumber(to) ? to->valueint : 10,
+                         cJSON_IsTrue(ow), presses);
+        } else if (strcmp(command, "ir.import") == 0) {
+            /* Brand pairing: externally found code in, stored NVS+SD.
+             * state_hex = 54 hex chars (Panasonic 27B) or durations =
+             * comma-separated us list. Exactly one. */
+            cJSON *sh = params ? cJSON_GetObjectItem(params, "state_hex") : NULL;
+            cJSON *du = params ? cJSON_GetObjectItem(params, "durations") : NULL;
+            cJSON *ch = params ? cJSON_GetObjectItem(params, "carrier_hz") : NULL;
+            cJSON *ow2 = params ? cJSON_GetObjectItem(params, "overwrite") : NULL;
+            uint8_t st[27]; uint16_t *raw = NULL; uint16_t raw_n = 0;
+            bool parse_ok = true;
+            if (cJSON_IsString(sh) && !cJSON_IsString(du)) {
+                if (strlen(sh->valuestring) != 54) parse_ok = false;
+                for (int i = 0; parse_ok && i < 27; i++) {
+                    unsigned v; char tmp[3] = {sh->valuestring[i*2], sh->valuestring[i*2+1], 0};
+                    char *end = NULL; v = strtoul(tmp, &end, 16);
+                    if (!end || *end) parse_ok = false; else st[i] = (uint8_t)v;
+                }
+                if (parse_ok) r = ir_import(d, a, st, NULL, 0,
+                    cJSON_IsNumber(ch) ? (uint16_t)ch->valueint : 0, cJSON_IsTrue(ow2));
+            } else if (cJSON_IsString(du) && !cJSON_IsString(sh)) {
+                raw = malloc(1024 * sizeof(uint16_t));
+                if (!raw) parse_ok = false;
+                const char *q = du->valuestring;
+                while (parse_ok && *q) {
+                    char *end = NULL; long v = strtol(q, &end, 10);
+                    if (end == q || v < 50 || v > 30000 || raw_n >= 1024) { parse_ok = false; break; }
+                    raw[raw_n++] = (uint16_t)v;
+                    q = end;
+                    if (*q == ',') q++; else if (*q) parse_ok = false;
+                }
+                if (parse_ok) r = ir_import(d, a, NULL, raw, raw_n,
+                    cJSON_IsNumber(ch) ? (uint16_t)ch->valueint : 0, cJSON_IsTrue(ow2));
+                free(raw);
+            } else parse_ok = false;
+            if (!parse_ok) {
+                cJSON_AddBoolToObject(payload, "sent_ok", false);
+                cJSON_AddStringToObject(payload, "error", "router_rejected");
+                cJSON_AddStringToObject(payload, "message",
+                    "give exactly one of state_hex (54 hex) or durations (csv us)");
+                cJSON_AddBoolToObject(payload, "sd_mounted", xb_sd35_is_mounted());
+                return result;
+            }
+        } else if (strcmp(command, "ir.delete") == 0) {
+            r = ir_delete(d, a);
+        } else {
+            cJSON_Delete(result);
+            return NULL;
+        }
+        cJSON_AddBoolToObject(payload, "sent_ok", r.ok);
+        if (r.error[0]) cJSON_AddStringToObject(payload, "error", r.error);
+        if (r.message[0]) cJSON_AddStringToObject(payload, "message", r.message);
+        cJSON_AddNumberToObject(payload, "sent_frames", r.sent_frames);
+        cJSON_AddNumberToObject(payload, "duration_ms", r.duration_ms);
+        cJSON_AddBoolToObject(payload, "stored", r.stored);
+        if (strcmp(command, "ir.learn") == 0 || strcmp(command, "ir.import") == 0 ||
+            strcmp(command, "ir.panasonic") == 0 || strcmp(command, "ir.send") == 0) {
+            cJSON_AddNumberToObject(payload, "presses", r.learn_presses);
+            cJSON_AddNumberToObject(payload, "symbols", r.symbols);
+            cJSON_AddBoolToObject(payload, "sd_stored", r.sd_stored);
+            cJSON_AddStringToObject(payload, "protocol",
+                !r.protocol_valid ? "none" :
+                r.protocol == IR_PROTO_PANASONIC_AC ? "panasonic_ac" :
+                r.protocol == IR_PROTO_NEC ? "nec" : "raw");
+            cJSON_AddNumberToObject(payload, "ignored_short", r.ignored_short);
+            cJSON_AddNumberToObject(payload, "ignored_repeat", r.ignored_repeat);
+            cJSON_AddNumberToObject(payload, "seen_max_durations", r.seen_max_durations);
+        }
+        cJSON_AddBoolToObject(payload, "sd_mounted", xb_sd35_is_mounted());
+        return result;
+    }
+    return NULL;
+}
+#endif
+
+#if CONFIG_MUSE_STACKCHAN_COMMANDS
+/* v2.6: camera/IR run on a worker task, never on the session task.
+ * On device, a synchronous camera init failure left the session task
+ * unable to answer the next commands (ir.list and device.health timed
+ * out at 30 s). The session only queues and returns {"_async": true};
+ * the worker replies through noise_ctrl_send_command_result, the same
+ * path watcher camera.capture uses. Single-flight: one at a time. */
+typedef struct {
+    noise_ctrl_session_generation_t session_generation;
+    char request_id[64];
+    char command[32];
+    cJSON *params; /* duplicated; worker owns it */
+} xiaobai_task_args_t;
+static _Atomic bool s_xiaobai_busy;
+static void xiaobai_command_task(void *arg) {
+    xiaobai_task_args_t *args = arg;
+    cJSON *result = xiaobai_command(args->command, args->params);
+    if (!result) result = command_error("unsupported", args->command);
+    noise_ctrl_send_command_result(args->session_generation, args->request_id, result);
+    cJSON_Delete(args->params);
+    free(args);
+    atomic_store(&s_xiaobai_busy, false);
+    stack_monitor_record(NULL);
+    vTaskDeleteWithCaps(NULL);
+}
+static cJSON *xiaobai_command_async(const char *command, cJSON *params,
+                                    const char *request_id,
+                                    noise_ctrl_session_generation_t gen) {
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&s_xiaobai_busy, &expected, true))
+        return command_error("busy", "camera/IR command already running");
+    xiaobai_task_args_t *args = calloc(1, sizeof(*args));
+    if (!args) {
+        atomic_store(&s_xiaobai_busy, false);
+        return command_error("out_of_memory", "failed to allocate camera/IR request");
+    }
+    args->session_generation = gen;
+    strncpy(args->request_id, request_id, sizeof(args->request_id) - 1);
+    strncpy(args->command, command, sizeof(args->command) - 1);
+    args->params = params ? cJSON_Duplicate(params, 1) : NULL;
+    if (xTaskCreateWithCaps(xiaobai_command_task, "xiaobai_cmd", 16384,
+                            args, 4, NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        cJSON_Delete(args->params);
+        free(args);
+        atomic_store(&s_xiaobai_busy, false);
+        return command_error("out_of_memory", "failed to start camera/IR task");
+    }
+    cJSON *async = cJSON_CreateObject();
+    cJSON_AddBoolToObject(async, "_async", true);
+    return async;
+}
+#endif
+
 #if CONFIG_MUSE_STACKCHAN_COMMANDS
 // stackchan.*'s integers: an absent one (or null) takes dflt; a whole number
 // in lo..hi is taken; anything else is refused.
@@ -5373,6 +5763,9 @@ static cJSON *on_ws_command(
     }
 #endif
 #if CONFIG_MUSE_STACKCHAN_COMMANDS
+    if (strcmp(command, "camera.capture") == 0 || strncmp(command, "ir.", 3) == 0 || strncmp(command, "sd.", 3) == 0) {
+        return xiaobai_command_async(command, params, request_id, session_generation);
+    }
     if (strncmp(command, "stackchan.", 10) == 0) {
         cJSON *result = stackchan_command(command, params);
         if (result) return result;
@@ -7335,6 +7728,9 @@ void app_run(void) {
     }
 
     config_store_init();
+#if CONFIG_MUSE_STACKCHAN_COMMANDS
+    ESP_LOGI(TAG, "xiaobai SD disabled (removed per Mason); no mount, GPIO35/CS untouched");
+#endif
     // Finish the owner's durable reset before anything can cache credentials or
     // start radios (and before a re-provisioning journal could restore what it
     // erases). Storage faults stay offline and retry without a reboot loop;
@@ -7451,6 +7847,13 @@ void app_run(void) {
     }
 #endif
 
+#if CONFIG_MUSE_ENABLED && CONFIG_MUSE_STACKCHAN_COMMANDS
+    /* Xiaobai v2.4: display/LVGL first. boot_task was racing this task's
+     * Wi-Fi scan/join + BLE; by display init internal RAM was fragmented
+     * and the LVGL task allocation failed -> abort loop (2026-12-27 log).
+     * Bounded wait: radios start anyway after 15 s. */
+    muse_glue_wait_ui_ready(15000);
+#endif
     wifi_mgr_init();
     heap_snapshot("after wifi_mgr_init");
 #if CONFIG_HOMEHUB_DEVICE_KEY_AUTH

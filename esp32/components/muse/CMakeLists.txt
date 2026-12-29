@@ -110,6 +110,7 @@ if(CONFIG_MUSE_ENABLED)
     endif()
     if(CONFIG_MUSE_VOICE_SESSION)
         list(APPEND srcs "muse_chat.c" "muse_account_api.c" "muse_chat_session.cpp" "muse_options_json.c")
+        list(APPEND srcs "muse_tts_edgetts.c")   # Xiaobai spoken replies (no-op without MUSE_TTS_URL)
         list(APPEND embed "test_reply.mp3")   # muse_chat_mp3_selftest
         if(CONFIG_MUSE_RESEND_NOTES)
             list(APPEND srcs "muse_resend.c")   # when a note that didn't send goes again

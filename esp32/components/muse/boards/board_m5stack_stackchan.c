@@ -1159,6 +1159,12 @@ esp_err_t stackchan_move(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg,
         *why = no;
         return ESP_ERR_INVALID_STATE;
     }
+    if (muse_state_capture_active()) {
+        /* v2.15: photographing. A move queued now would turn the head
+         * mid-capture; refuse so the caller retries after the shot. */
+        *why = "camera capture in progress: head held still, retry after";
+        return ESP_ERR_INVALID_STATE;
+    }
     /* The advertised range (inside the servos' window), in whole degrees. */
     int yaw = clamp_int(yaw_deg, -STACKCHAN_YAW_LIMIT_DEG, STACKCHAN_YAW_LIMIT_DEG);
     int pitch = clamp_int(pitch_deg, -STACKCHAN_PITCH_DOWN_DEG, STACKCHAN_PITCH_UP_DEG);
@@ -1166,7 +1172,7 @@ esp_err_t stackchan_move(stackchan_move_kind_t kind, int yaw_deg, int pitch_deg,
         .kind = kinds[kind],
         .yaw = clamp_int(YAW_CENTER + sc_deg_to_steps(yaw), YAW_MIN, YAW_MAX),
         .pitch = clamp_int(PITCH_CENTER + sc_deg_to_steps(pitch), PITCH_MIN, PITCH_MAX),
-        .move_ms = clamp_int(move_ms, 1, 10000),
+        .move_ms = clamp_int(move_ms * 2, 1, 10000), /* xiaobai v2: half head speed */
         .hold_ms = clamp_int(hold_ms, 0, 600000),
         .count = clamp_int(count, 1, 5),
     };
@@ -1336,6 +1342,20 @@ static void stackchan_motion_task(void *arg)
         }
         bool woke = quiet;   /* as on a mode change: the mode takes torque back */
         quiet = false;
+        if (muse_state_capture_active()) {
+            /* v2.15 capture focus: cancel queued Muse moves/gestures and
+             * hold the last sent pose. No pattern goal (thinking tilt,
+             * speaking nod) is written while the shutter runs; torque
+             * stays as it was, so the head neither turns nor droops. */
+            taskENTER_CRITICAL(&s_muse_lock);
+            bool ended = muse_cancel_locked(false);
+            taskEXIT_CRITICAL(&s_muse_lock);
+            if (ended) {
+                s_muse_pose_tries = 0;
+                ESP_LOGI(TAG, "capture focus: head moves cancelled, pose held");
+            }
+            continue;
+        }
         bool torque_was_on = torque_active;   /* a Muse move this loop starts from where the servos say, if not */
         float level = muse_state_level();
         float t = (float)(esp_timer_get_time() % 31415926) / 1000000.0f;
@@ -1444,8 +1464,8 @@ static void stackchan_motion_task(void *arg)
                 break;
             }
             /* Curious tilted posture while reasoning / thinking */
-            float tilt = sinf(t * 2.8f) * 25.0f;
-            float nod = cosf(t * 2.8f) * 12.0f;
+            float tilt = sinf(t * 1.4f) * 25.0f; /* xiaobai v2: half speed */
+            float nod = cosf(t * 1.4f) * 12.0f;
             target_yaw = YAW_CENTER + (int)tilt;
             target_pitch = PITCH_CENTER + 20 + (int)nod;
 
@@ -1465,8 +1485,8 @@ static void stackchan_motion_task(void *arg)
                 break;
             }
             /* Expressive conversational micro-movements synced with voice level */
-            float nod = sinf(t * 7.5f) * (10.0f + 22.0f * level);
-            float tilt = sinf(t * 3.2f) * (12.0f + 28.0f * level);
+            float nod = sinf(t * 3.75f) * (10.0f + 22.0f * level);
+            float tilt = sinf(t * 1.6f) * (12.0f + 28.0f * level);
             target_pitch = PITCH_CENTER + 10 + (int)nod;
             target_yaw = YAW_CENTER + (int)tilt;
 
@@ -1630,6 +1650,11 @@ static lv_display_t *display_start(lv_indev_t **touch)
     port_cfg.task_affinity = MUSE_UI_CORE;
     port_cfg.task_priority = MUSE_UI_PRIORITY;
     port_cfg.task_stack = 10240;
+    /* Xiaobai v2.4: LVGL stack in PSRAM. Internal RAM at display init is
+     * fragmented by Wi-Fi/BLE (log 2026-12-27: Create LVGL task fail ->
+     * abort loop); PSRAM has ~5 MB free. Same caps other boards' LVGL
+     * adapter tasks use (MUSE_BIG_CAPS). */
+    port_cfg.task_stack_caps = MUSE_BIG_CAPS;
     if (lvgl_port_init(&port_cfg) != ESP_OK) {
         return NULL;
     }
@@ -1791,6 +1816,11 @@ static unsigned poll_buttons(void)
     unsigned ev = click_down ? MUSE_BTN_TALK_RELEASE : 0;
     click_down = false;
     if (!s_pmu || !muse_pmu_key_due(&tick, PMU_KEY_EVERY)) {
+        return ev;
+    }
+    if (muse_state_capture_active()) {
+        /* Capture focus gate: avoid contending with camera SCCB on shared
+         * I2C_SYS while photographing or holding preview. */
         return ev;
     }
     if (s_keys_stale) {
@@ -2008,6 +2038,36 @@ static const muse_board_t s_board = {
     .set_brightness = set_brightness,
     .safe_display_off = safe_display_off,
     .audio_init = audio_init,
+    /* v2.8: replies at volume 100 were too quiet. The AW88298 path has no
+     * headroom left in the volume knob: esp_codec_dev's default curve maps
+     * 100 -> 0 dB and aw88298_set_vol then subtracts the BSP's hw_gain
+     * pa_gain=15, so the amp's digital volume already sits at -15 dB with
+     * +15 dB of PA gain behind it; turning the knob up is not an option
+     * and lowering it (a cap like the ES8311 boards' SPK_VOL_TOP_DB) would
+     * only make it quieter. Loudness has to come from the speech chain
+     * (muse_spk_dsp defaults: compressor -30 dBFS 4:1, +20 dB makeup,
+     * limiter ceiling -1 dBFS), which raises speech RMS toward a peak
+     * ceiling 1 dB BELOW the 0 dBFS peaks v2.7 already played at volume
+     * 100, so it cannot push the amp past a level it has already seen.
+     * HPF 400 Hz as on the other M5Stack small-speaker board
+     * (board_m5stack_voices3r) instead of the 700 Hz default measured on
+     * the ESP-Mosaico's smaller speaker. Makeup +22 dB (default +20):
+     * the TTS source is about -23 LUFS, and the chain's job is to
+     * normalise it up toward the -1 dBFS limiter ceiling without
+     * clipping -- host simulation of the real muse_spk_dsp code with a
+     * speech-like -23 dBFS RMS signal gives output RMS about
+     * -14.8 dBFS at makeup 20 and -13.3 dBFS at 22, peak held at the
+     * -1 dBFS ceiling either way. Target: peaks at the ceiling, speech
+     * RMS roughly -13..-15 dBFS into the amp at volume 100. Actual
+     * loudness/distortion on the AW88298 speaker is unverified until
+     * the device test; >spk.dsp retunes live if it pumps or buzzes.
+     * A saved >spk.dsp NVS blob, if one was ever written from the
+     * console, still wins over these defaults (muse_spk_dsp cfg_ready
+     * load order); the boot log prints the effective settings so that
+     * is checkable on device. */
+    .speaker_speech_chain = true,
+    .speaker_dsp_hpf_hz = 400.0f,
+    .speaker_dsp_makeup_db = 22.0f,
     .mic_slot = -1,
     .set_mic_gain = set_mic_gain,
     .poll_buttons = poll_buttons,

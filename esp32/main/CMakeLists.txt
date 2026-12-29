@@ -76,6 +76,8 @@ endif()
 
 set(GADGET_REQUIRES
     muse_wakeword   # empty unless MUSE_WAKEWORD_ENABLE (wake_word.c)
+    xiaobai_camera_sd  # xiaobai v2: GC0308 camera + SD (GPIO35)
+    xiaobai_ir         # xiaobai v2: IR send/learn
     nvs_flash
     network_proxy
     muse_restart

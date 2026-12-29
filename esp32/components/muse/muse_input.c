@@ -2638,7 +2638,7 @@ static bool read_line(char *buf, size_t cap)
 static char *s_chat;        /* the message so far */
 static size_t s_chat_len;
 
-static void chat_line(char *piece, bool last, bool whole)
+static void chat_line(char *piece, bool last, bool whole, bool spoken)
 {
     size_t n = muse_chat_unescape(piece);
     if (!s_chat) {
@@ -2657,7 +2657,14 @@ static void chat_line(char *piece, bool last, bool whole)
     s_chat[s_chat_len] = '\0';
     muse_chat_console("ack", NULL, "\"bytes\":%u", (unsigned)s_chat_len);
     if (last) {
-        muse_chat_text_turn(s_chat);   /* frees it */
+#if CONFIG_MUSE_UI_TEXT_TURN
+        if (spoken) {
+            muse_chat_ui_text_turn(s_chat);   /* frees it; reply is spoken */
+        } else
+#endif
+        {
+            muse_chat_text_turn(s_chat);   /* frees it */
+        }
         s_chat = NULL;
     }
 }
@@ -3897,9 +3904,16 @@ static bool console_command(char *line, bool whole)
     }
     bool last = !strncmp(line, "chat=", 5);
     if (last || !strncmp(line, "chat+=", 6)) {
-        chat_line(line + (last ? 5 : 6), last, whole);
+        chat_line(line + (last ? 5 : 6), last, whole, false);
         return true;
     }
+#if CONFIG_MUSE_UI_TEXT_TURN
+    /* Xiaobai: "say=TEXT" is a text turn whose reply is spoken aloud. */
+    if (!strncmp(line, "say=", 4)) {
+        chat_line(line + 4, true, whole, true);
+        return true;
+    }
+#endif
     return false;
 #else
     (void)whole;

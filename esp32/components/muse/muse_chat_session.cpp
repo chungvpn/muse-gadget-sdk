@@ -99,6 +99,7 @@ extern "C" {
 #endif
 #include "muse_voice_call_priv.h"
 #endif
+extern "C" bool muse_voice_reply_started(void);
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
 #include "muse_review.h"
 #endif
@@ -143,7 +144,7 @@ static const char *TAG = "muse_chat_session";
 #define MP3_HOLD (1441 + 4)               /* the largest MP3 frame and the next header */
 #define MP3_POLL_ROOM (SCRATCH + 8192)     /* stop reading the socket below this much MP3 room */
 static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP3 buffer empty");
-#define MP3_DECODE_PRIORITY 2              /* a file, or a piece of one (decode_in_task): below the session tasks' 5 */
+#define MP3_DECODE_PRIORITY 2              /* a whole file (muse_chat_mp3_decode): below the session tasks' 5 */
 #define MP3_DECODE_SLICE_US 20000          /* then it gives up the core for a tick */
 #define MP3_DECODE_WINDOW (16 * 1024)      /* per call: any frame and the next headers, and a bound on its search */
 /* A window with no frame in it: the next starts this far back, so a frame it cut off (a free-format one is found
@@ -179,7 +180,7 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
 #define TEXT_REPLY_TIMEOUT_US (5 * 60 * 1000000LL)   /* typed turns: agents can work a while */
 #define TEXT_TURN_CAP_US (15 * 60 * 1000000LL)
 #define TEXT_BUSY_HOLD_US (5 * 60 * 1000000LL)
-#define DETACH_US (20 * 1000000LL)         /* acked, Muse working, no reply yet: say so, and free the device */
+#define DETACH_US REPLY_TIMEOUT_US         /* acked, Muse working, no reply yet: say so, and free the device */
 #define PENDING_US (30 * 60 * 1000000LL)   /* how long a detached request's reply is waited for */
 #define PENDING_IDLE_US (10 * 1000000LL)   /* ... once Muse no longer says it's working */
 /*
@@ -195,9 +196,16 @@ static_assert(MP3_BUF > MP3_POLL_ROOM + MP3_HOLD, "reads would stall with the MP
 
 /* ---- Voice task <-> session task ---- */
 
+/* Xiaobai: the WG1200 ui_text turn, optionally on other boards
+ * (CONFIG_MUSE_UI_TEXT_TURN), where its reply is also spoken. */
+#ifndef CONFIG_MUSE_UI_TEXT_TURN
+#define CONFIG_MUSE_UI_TEXT_TURN 0
+#endif
+#define MUSE_UI_TEXT_ENABLED (CONFIG_MUSE_BOARD_WXM_WG1200 || CONFIG_MUSE_UI_TEXT_TURN)
+
 enum cmd_type_t : uint8_t {
     CMD_CONNECT, CMD_FORGET, CMD_BEGIN, CMD_END, CMD_CANCEL, CMD_TEXT,
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
     CMD_UI_TEXT,
 #endif
     CMD_TEXT_CANCEL, CMD_WAKE, CMD_INCOMING, CMD_OPTION,
@@ -335,7 +343,7 @@ struct turn_t {
     bool dict_full;          /* its transcript is full: nothing more is added */
     char dict_committed[1024];   /* its finals so far: the transcript without the partial */
 #endif
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
     bool ui_text;            /* also drive on-screen THINKING/SPEAKING captions */
     int64_t pace_us;
 #endif
@@ -416,6 +424,7 @@ struct pending_t {
 /* 10 KB, most of it the MP3 decoder: in PSRAM on boards that let static data go
  * there (the AIPI), so Wi-Fi setup and TLS have the internal RAM. */
 EXT_RAM_BSS_ATTR static turn_t s_turn;
+static std::atomic<bool> s_tts_suppressed{false};  /* sound.play caption patch: declared before turn_finish/turn_start */
 EXT_RAM_BSS_ATTR static pending_t s_pending;
 static muse_options_t *s_option_send, *s_option_save;
 static bool s_option_sending;
@@ -520,7 +529,7 @@ enum mark_t : uint8_t { M_RELEASE, M_SENT, M_ACK, M_TEXT, M_DONE, M_TTS, M_MP3, 
 static const char *const MARK_NAMES[M_COUNT] = { "release", "sent", "ack", "text", "done", "tts", "mp3", "audio" };
 static int64_t s_marks[M_COUNT];
 static char s_reply_shown[EV_TEXT];   /* the pre-speech caption last sent */
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
 #define SENT_PAGE_S 8                 /* how long each page of a touchscreen turn's prompt stays up */
 static char *s_sent;                  /* "SENT: <prompt>" of a touchscreen turn, shown until the reply */
 static int s_sent_slot;               /* the SENT_PAGE_S period whose page is up, -1 before the first */
@@ -561,6 +570,36 @@ static void log_marks(void)
     ESP_LOGI(TAG, "timing (ms after release):%s", n ? line : " none");
 }
 
+/* Xiaobai Phase 0 measurement: T0 sent/released, T1 first reply message
+ * complete, T2 first reply audio queued, T3 last message finished
+ * speaking/showing. One line per point plus a summary, all ms since T0,
+ * for the 20-turn p50/p90 run. T2/T3 stay -1 on a silent-caption turn. */
+static int64_t s_meas[4];
+static void meas(int point)
+{
+    if (point < 0 || point > 3 || s_meas[point]) {
+        return;
+    }
+    s_meas[point] = now_us();
+    if (point == 0) {
+        ESP_LOGI(TAG, "MEAS T0 sent");
+    } else if (s_meas[0]) {
+        ESP_LOGI(TAG, "MEAS T%d +%lld ms", point,
+                 (long long)((s_meas[point] - s_meas[0]) / 1000));
+    }
+}
+static void meas_summary(void)
+{
+    if (!s_meas[0]) {
+        return;
+    }
+    long long d[4];
+    for (int i = 0; i < 4; i++) {
+        d[i] = s_meas[i] ? (long long)((s_meas[i] - s_meas[0]) / 1000) : -1;
+    }
+    ESP_LOGI(TAG, "MEAS summary T0=0 T1=%lld T2=%lld T3=%lld ms", d[1], d[2], d[3]);
+}
+
 static void *psram_alloc(size_t n)
 {
     return heap_caps_malloc_prefer(n, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
@@ -592,7 +631,11 @@ static void json_hooks_install(void)
 
 static void emit(muse_chat_ev_t type, const char *text)
 {
+#if MUSE_UI_TEXT_ENABLED
+    if (s_turn.text && !(CONFIG_MUSE_UI_TEXT_TURN && s_turn.ui_text)) {
+#else
     if (s_turn.text) {
+#endif
         return;   /* typed turns report to the console instead */
     }
     ev_t ev = {};
@@ -1297,9 +1340,8 @@ static bool resolve_vm(char *err, size_t err_cap)
 
 /* Settings > Chat's side chat. Muse makes a side chat on its first message,
  * and /chat/subscribe answers 404 for one it hasn't made yet: until a turn's
- * message to it is acknowledged, or a call to it is live, the subscription
- * follows the main chat (s_side_missing), so the connection stays up, then
- * moves to the side chat.
+ * message to it is acknowledged the subscription follows the main chat
+ * (s_side_missing), so the connection stays up, then moves to the side chat.
  * The subscription follows a turn's own chat (s_turn.sid) from the turn's
  * start, and Settings > Chat's between turns: a chat chosen during a turn or
  * a call takes over once it's over, never under a reply on its way. */
@@ -1387,20 +1429,13 @@ static bool follow_chosen_chat(void)
     return follow_chat(sid);
 }
 
-/* Muse has side chat `sid` now (a turn's message to it was acknowledged, or a call is live on it): if it hadn't made
- * it (s_side_missing), the subscription can follow it from here on. */
-static void side_chat_made(const char *sid)
-{
-    if (sid[0] && !strcmp(sid, s_side_missing)) {
-        s_side_missing[0] = '\0';
-    }
-}
-
 /* A turn's message was acknowledged: a side chat Muse hadn't made (s_side_missing) it has made now, so the
  * subscription moves there, before the reply. False: as follow_chat(). */
 static bool follow_made_side_chat(void)
 {
-    side_chat_made(s_turn.sid);
+    if (s_turn.sid[0] && !strcmp(s_turn.sid, s_side_missing)) {
+        s_side_missing[0] = '\0';
+    }
     return follow_chat(s_turn.sid);
 }
 
@@ -1651,6 +1686,7 @@ static void turn_finish(void)
     s_turn.dict_id = s_turn.chat_id = 0;
     s_turn.tts_msg = -1;
     s_turn.silent = false;
+    s_tts_suppressed.store(false);
     tts_cancel();
     s_turn.mp3_len = 0;
 #if CONFIG_MUSE_PHOTO_NOTES
@@ -1670,7 +1706,7 @@ static void turn_fail(const char *why)
     if (s_turn.text) {
         muse_chat_console("error", why, nullptr);
     }
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
     if (s_turn.ui_text) {
         muse_state_set_progress(0);
         muse_state_set_mode(MUSE_MODE_IDLE);
@@ -1688,7 +1724,7 @@ static void turn_done(bool complete)
         muse_chat_console("done", nullptr, "\"messages\":%d,\"complete\":%s", s_turn.nmsgs,
                            complete ? "true" : "false");
     }
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
     if (s_turn.ui_text) {
         muse_state_set_progress(0);
         muse_state_set_mode(MUSE_MODE_IDLE);
@@ -1701,7 +1737,7 @@ static void turn_done(bool complete)
 
 /* Ends any turn in progress and starts a fresh one. False if Hatch can't be reached. */
 static bool turn_start(uint32_t gen, bool text
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
                        , bool ui_text = false, const char *prompt_text = nullptr
 #endif
 )
@@ -1728,15 +1764,17 @@ static bool turn_start(uint32_t gen, bool text
     s_turn.review = muse_review_turn();
 #endif
     s_turn.text = text;
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
     s_turn.ui_text = ui_text;
 #endif
     s_turn.tts_msg = -1;
+    s_tts_suppressed.store(false);
     memset(s_marks, 0, sizeof(s_marks));
+    memset(s_meas, 0, sizeof(s_meas));
     s_reply_shown[0] = '\0';
     s_turn.start_us = now_us();
     resampler_init(&s_turn.up, MIC_RATE, DICT_RATE);
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
     free(s_sent);
     s_sent = nullptr;
     s_sent_slot = -1;
@@ -1997,8 +2035,9 @@ static bool record_note(void)
         return true;
     }
     mark(M_RELEASE);
+    meas(0);
     double secs = (double)s_turn.pcm_bytes / (MIC_RATE * 2);
-    if (secs < MUSE_CHAT_NOTE_MIN_MS / 1000.0) {
+    if (secs < 0.3) {
         turn_fail("DIDN'T CATCH THAT");   /* resets the half-sent request */
         return true;
     }
@@ -2110,16 +2149,17 @@ static void post_chat(const char *text)
 }
 
 /* A typed turn: the text goes straight to the chat. */
-#if CONFIG_MUSE_BOARD_WXM_WG1200
-static void text_begin(const char *text, bool ui_text = false)
+#if MUSE_UI_TEXT_ENABLED
+static void text_begin(const char *text, bool ui_text = false, uint32_t gen = 0)
 {
-    if (!turn_start(0, true, ui_text, text) || !turn_chat()) {
+    if (!turn_start(gen, true, ui_text, text) || !turn_chat()) {
         return;
     }
     ESP_LOGI(TAG, "typed turn: %u bytes (ui=%d)", (unsigned)strlen(text), (int)ui_text);
     send_chat(text, "text", false);
     if (s_turn.phase == P_WAIT_REPLY) {
         mark(M_SENT);
+        meas(0);
         muse_chat_console("sent", nullptr, "\"bytes\":%u", (unsigned)strlen(text));
         if (s_turn.ui_text) {
             muse_state_set_mode(MUSE_MODE_THINKING);
@@ -2624,7 +2664,7 @@ static void show_reply_start(const msg_t &m)
     }
 }
 
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
 /* Updates the on-screen reply page for a WG1200 touchscreen text turn. */
 static void show_ui_reply_page(void)
 {
@@ -2660,7 +2700,7 @@ static void forget_reply_text(int i)
         return;
     }
     s_reply_shown[0] = '\0';
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
     if (s_turn.ui_text) {
         muse_state_set_caption("%s", "");
         show_ui_reply_page();   /* another message's page, if one has text */
@@ -2761,6 +2801,9 @@ static void message_done(int i, const char *final_text, bool row = false)
     }
     m.done = true;
     mark(M_DONE);
+    if (m.len) {
+        meas(1);
+    }
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
     /* Keep complete final text, rather than the 1 KB automatic-caption copy.
      * turn_detach()'s own "working on it" notice isn't an answer: keep the last one. */
@@ -2789,7 +2832,7 @@ static void message_done(int i, const char *final_text, bool row = false)
     if (s_turn.text) {
         /* The whole text if the pieces didn't add up to it (a line skipped, say): the reader uses it instead. */
         size_t n = m.console_bytes;
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
         if (s_turn.ui_text && !m.len && final_text && final_text[0]) {
             append_text(m, final_text);
             n = strlen(final_text);
@@ -2803,7 +2846,7 @@ static void message_done(int i, const char *final_text, bool row = false)
             n = 0;
             muse_chat_console("final", "", "\"msg\":%d", i);   /* the reader drops what streamed too */
         }
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
         if (s_turn.ui_text && m.len && m.tts == TTS_NONE) {
             m.tts = TTS_QUEUED;
             show_ui_reply_page();
@@ -3135,7 +3178,7 @@ static void turn_detach(void)
     }
     ESP_LOGI(TAG, "no reply after %d s: telling the user, and waiting in the background", (int)(DETACH_US / 1000000));
     char notice[128];
-    strlcpy(notice, "Muse is working on it. I'll tell you when it's done.", sizeof(notice));
+    strlcpy(notice, "等我一下，還在想。", sizeof(notice));
     int i = s_turn.nmsgs++;
     s_turn.msgs[i] = msg_t{};
     strlcpy(s_turn.msgs[i].id, "local-notice", sizeof(s_turn.msgs[i].id));
@@ -3363,7 +3406,7 @@ static void on_message(const char *event, cJSON *payload, cJSON *line)
             append_text(m, text);
             m.console_bytes += strlen(text);
             muse_chat_console("text", text, "\"msg\":%d", i);
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
             if (s_turn.ui_text) {
                 show_ui_reply_page();
             }
@@ -3421,7 +3464,7 @@ static void on_chat_ack(stream_t *s)
 
 /* ---- Turn: speech ---- */
 
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
 static bool has_reply_text(void)
 {
     for (int i = 0; i < s_turn.nmsgs; i++) {
@@ -3436,6 +3479,16 @@ static bool has_reply_text(void)
 /* ---- Speaking replies (muse_tts.h) ---- */
 
 static std::atomic<const muse_tts_provider_t *> s_tts{nullptr};
+extern "C" void muse_tts_suppress_turn(void)
+{
+    s_tts_suppressed.store(true);
+    const muse_tts_provider_t *tts = s_tts.load();
+    if (tts) {
+        tts->cancel();
+    }
+}
+
+extern "C" void muse_tts_unsuppress_turn(void) { s_tts_suppressed.store(false); }
 
 extern "C" void muse_tts_set_provider(const muse_tts_provider_t *provider)
 {
@@ -3486,7 +3539,7 @@ static void pace_shown(msg_t &m, int i)
     size_t shown = s_turn.texts ? CAPTION_LEN(s_turn.texts + i * TEXT_MAX) : m.len;
     m.pcm_frames = (uint32_t)(shown * MIC_RATE / TEXT_CHARS_PER_S);
     s_turn.silent = true;
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
     s_turn.pace_us = now_us();
 #endif
 }
@@ -3497,7 +3550,17 @@ static void pace_shown(msg_t &m, int i)
 static void tts_pump(void)
 {
     const muse_tts_provider_t *tts = s_tts.load();
-    if (!tts || s_turn.mp3_ended) {
+    if (!tts || s_turn.mp3_ended || s_turn.tts_msg < 0 || s_turn.tts_msg >= s_turn.nmsgs) {
+        return;
+    }
+    msg_t &cur = s_turn.msgs[s_turn.tts_msg];
+    if (s_tts_suppressed.load()) {
+        ESP_LOGI(TAG, "sound.play took over; cancelling TTS for message %s", cur.id);
+        tts->cancel();
+        s_turn.spoken = false;
+        s_turn.mp3_len = 0;
+        s_turn.mp3_ended = true;
+        pace_shown(cur, s_turn.tts_msg);
         return;
     }
     muse_tts_state_t st = tts->state();   /* before draining: see muse_tts.h */
@@ -3528,7 +3591,13 @@ static void start_tts(void)
     if (s_turn.tts_msg >= 0) {
         return;
     }
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+    if (muse_state_capture_active()) {
+        /* v2.15: photographing first. The queued reply (and the 20 s
+         * local notice) starts only once the capture/preview gate
+         * lifts; text/captions already received are kept. */
+        return;
+    }
+#if MUSE_UI_TEXT_ENABLED
     if (s_turn.ui_text && !has_reply_text() && s_sent && s_turn.chat_us > 0) {
         /* The prompt's pages take turns until the reply starts: it's there to
          * check what went out, not to be read at speaking pace. */
@@ -3567,16 +3636,21 @@ static void start_tts(void)
         /* Speech is the voice session's: a typed (or on-screen) turn's reply has no
          * task draining its audio, so the provider is never asked for it. */
         bool voiced = !s_turn.text;
-#if CONFIG_MUSE_BOARD_WXM_WG1200
-        voiced = voiced && !s_turn.ui_text;
+#if MUSE_UI_TEXT_ENABLED
+        /* WG1200 ui_text stays silent (no speaker path); Xiaobai's spoken
+         * variant (CONFIG_MUSE_UI_TEXT_TURN) voices it, and the voice task
+         * drains its audio (muse_chat_ui_text_take). */
+        voiced = voiced || (CONFIG_MUSE_UI_TEXT_TURN && s_turn.ui_text);
 #endif
-        if (voiced && tts_speak(i)) {
+        bool is_local_notice = (strcmp(m.id, "local-notice") == 0);
+        if (voiced && !s_tts_suppressed.load() && tts_speak(i)) {
             ESP_LOGI(TAG, "speaking message %s (%u chars)", m.id, (unsigned)m.len);
         } else {
             pace_shown(m, i);
-            ESP_LOGI(TAG, "showing message %s (%u chars)", m.id, (unsigned)m.len);
+            ESP_LOGI(TAG, "showing message %s (%u chars)%s", m.id, (unsigned)m.len,
+                     (!is_local_notice && s_tts_suppressed.load()) ? " (TTS suppressed by sound.play)" : "");
         }
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
         if (s_turn.ui_text) {
             show_ui_reply_page();
         } else {
@@ -3621,7 +3695,7 @@ static void pace_silently(void)
     static const int16_t zeros[256] = {};
     msg_t &m = s_turn.msgs[s_turn.tts_msg];
     uint32_t end = m.pcm_start + m.pcm_frames + TEXT_HOLD_S * MIC_RATE;
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
     if (s_turn.ui_text) {
         int64_t now = now_us();
         int64_t dt_us = now - s_turn.pace_us;
@@ -3659,6 +3733,14 @@ static void pace_silently(void)
 static void decode(void)
 {
     if (s_turn.tts_msg < 0) {
+        return;
+    }
+    if (muse_state_capture_active()) {
+        /* v2.15: pause speaking mid-reply for the shot. MP3 already
+         * fetched stays buffered; PCM already queued to the voice task
+         * (a fraction of a second) plays out and cannot be retracted.
+         * Synthesis already in flight keeps downloading into the ring,
+         * so resuming does not restart the request. */
         return;
     }
     if (s_turn.spoken) {
@@ -3702,6 +3784,7 @@ static void decode(void)
         size_t n = resample(&s_turn.down, s_pcm, samples, s_pcm16);
         if (s_turn.gen == s_gen.load()) {
             mark(M_AUDIO);
+            meas(2);
             xStreamBufferSend(s_out, s_pcm16, n * sizeof(int16_t), 0);
         }
         s_turn.pcm_out += n;
@@ -3773,7 +3856,7 @@ static void check_turn(void)
     }
     if (!ours) {
         /* Muse says it's still on it: say so, and play its reply when it comes. */
-        if (!text && s_turn.acked && s_turn.agent_busy && s_incoming_used && t - s_turn.chat_us > DETACH_US) {
+        if (!text && s_turn.acked && s_incoming_used && !muse_voice_reply_started() && t - s_turn.chat_us > REPLY_TIMEOUT_US && !s_turn.agent_busy) {
             turn_detach();
             return;
         }
@@ -3793,6 +3876,8 @@ static void check_turn(void)
         return;
     }
     ESP_LOGI(TAG, "turn done: %d message(s) in %.1fs", s_turn.nmsgs, (t - s_turn.start_us) / 1e6);
+    meas(3);
+    meas_summary();
     log_marks();
     /* Still working (or told so): its next message comes in the background. */
     bool more = !text && s_incoming_used && (s_turn.detached || s_turn.agent_busy);
@@ -4718,14 +4803,23 @@ static void handle(const cmd_t &cmd)
         }
         break;
     case CMD_TEXT:
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
     case CMD_UI_TEXT:
 #endif
         if (s_turn.phase != P_IDLE && !s_turn.text) {
             muse_chat_console("error", "BUSY WITH A VOICE TURN", nullptr);
+#if MUSE_UI_TEXT_ENABLED
+            if (cmd.type == CMD_UI_TEXT && CONFIG_MUSE_UI_TEXT_TURN) {
+                ev_t ev = {};
+                ev.type = MUSE_CHAT_EV_ERROR;
+                ev.gen = cmd.gen;
+                strlcpy(ev.text, "BUSY WITH A VOICE TURN", sizeof(ev.text));
+                xQueueSend(s_events, &ev, pdMS_TO_TICKS(200));
+            }
+#endif
         } else {
-#if CONFIG_MUSE_BOARD_WXM_WG1200
-            text_begin(cmd.text, cmd.type == CMD_UI_TEXT);
+#if MUSE_UI_TEXT_ENABLED
+            text_begin(cmd.text, cmd.type == CMD_UI_TEXT, cmd.gen);
 #else
             text_begin(cmd.text);
 #endif
@@ -5180,17 +5274,6 @@ extern "C" void muse_chat_set_resting(bool resting)
 /* The call sizes its reply-buffer headroom by the largest frame body. */
 static_assert(SCRATCH <= MUSE_SESSION_FRAME_MAX, "inbound frames outgrew the call's reply headroom");
 
-extern "C" void muse_session_call_thread_id(char *out, size_t cap)
-{
-    muse_settings_chat_session(out, cap);
-}
-
-/* A call to a side chat Muse hadn't made makes it: once the call is over, follow_chosen_chat() follows it there. */
-extern "C" void muse_session_call_thread_live(const char *thread_id)
-{
-    side_chat_made(thread_id);
-}
-
 extern "C" int64_t muse_session_call_open(bool media, const char *path, const char *content_type, const char *body,
                                           bool end_body)
 {
@@ -5310,19 +5393,38 @@ extern "C" void muse_chat_text_turn(char *text)
     }
 }
 
-#if CONFIG_MUSE_BOARD_WXM_WG1200
+#if MUSE_UI_TEXT_ENABLED
+/* Xiaobai: a spoken ui_text turn waits for the voice task to drain its
+ * reply audio (muse_chat_ui_text_take, polled in muse_voice.c). */
+static std::atomic<bool> s_ui_text_waiting{false};
+
+extern "C" bool muse_chat_ui_text_take(void)
+{
+    return CONFIG_MUSE_UI_TEXT_TURN && s_ui_text_waiting.exchange(false);
+}
+
 extern "C" void muse_chat_ui_text_turn(char *text)
 {
-    cmd_t cmd{ CMD_UI_TEXT, 0, text };
+    /* Numbered like a press, so its events pass the voice task's gen filter
+     * and a press that follows replaces it. */
+    uint32_t gen = CONFIG_MUSE_UI_TEXT_TURN ? ++s_gen : 0;
+    cmd_t cmd{ CMD_UI_TEXT, gen, text };
     if (!s_cmds || !muse_chat_configured()) {
         muse_chat_console("error", "MUSE NOT SET UP", nullptr);
         muse_state_set_asleep(false);
         muse_state_set_mode(MUSE_MODE_ERROR);
         muse_state_set_caption("MUSE NOT SET UP");
         free(text);
-    } else if (xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(1000)) != pdTRUE) {
-        muse_chat_console("error", "BUSY", nullptr);
-        free(text);
+    } else {
+        if (CONFIG_MUSE_UI_TEXT_TURN) {
+            drain_out();
+            s_ui_text_waiting = true;
+        }
+        if (xQueueSend(s_cmds, &cmd, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            s_ui_text_waiting = false;
+            muse_chat_console("error", "BUSY", nullptr);
+            free(text);
+        }
     }
 }
 #endif
@@ -5464,14 +5566,15 @@ extern "C" size_t muse_chat_turn_read(int16_t *pcm, size_t frames, int wait_ms)
     return xStreamBufferReceive(s_out, pcm, frames * sizeof(int16_t), pdMS_TO_TICKS(wait_ms)) / sizeof(int16_t);
 }
 
-/* An ID3v2 tag at p: its whole size (header, body and a v2.4 footer), however much of it len holds, else 0. */
+/* An ID3v2 tag at p: its whole size (header, body and a v2.4 footer), else 0. */
 static size_t id3v2_size(const uint8_t *p, size_t len)
 {
     if (len < 10 || memcmp(p, "ID3", 3) || p[3] < 2 || p[3] > 4 || p[4] || ((p[6] | p[7] | p[8] | p[9]) & 0x80)) {
         return 0;
     }
-    return 10 + ((size_t)p[6] << 21 | (size_t)p[7] << 14 | (size_t)p[8] << 7 | p[9]) +
-           (p[3] == 4 && (p[5] & 0x10) ? 10 : 0);
+    size_t n = 10 + ((size_t)p[6] << 21 | (size_t)p[7] << 14 | (size_t)p[8] << 7 | p[9]) +
+               (p[3] == 4 && (p[5] & 0x10) ? 10 : 0);
+    return n < len ? n : len;
 }
 
 /* Where the next ID3v2 tag at or after from starts, else len. */
@@ -5490,80 +5593,51 @@ static size_t id3v2_next(const uint8_t *p, size_t from, size_t len)
     return len;
 }
 
-/* An MP3 decoded in pieces as it arrives (muse_chat_mp3_stream_*), or in one (mp3_decode_buf). Between pieces it
- * keeps the decoder, whose bit reservoir and synthesis state the next frame needs, the resampler, what's left of an
- * ID3v2 tag the last piece began and the bytes searched without a frame, so a file cut anywhere decodes to the
- * samples it would whole. */
-struct mp3_stream_t {
-    mp3dec_t dec;
-    resampler_t rs;
-    int rate;
-    size_t skip;        /* bytes of an ID3v2 tag past the last piece's end */
-    size_t gap, junk;   /* bytes that gave no samples, searched or in a frame: since the last frame, and in all */
-    bool junked;        /* past MP3_DECODE_JUNK_MAX or _TOTAL: the rest isn't searched */
-    int16_t pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
-    /* One frame resampled: never more than a stereo frame's count, and resample()'s 2. */
-    int16_t frame[MINIMP3_MAX_SAMPLES_PER_FRAME + 2];
-};
-
-static void mp3_stream_init(mp3_stream_t *st)
-{
-    memset(st, 0, sizeof(*st));
-    mp3dec_init(&st->dec);
-}
-
-/* Decodes mp3[0, len), the bytes right after those the last call used, to MIC_RATE mono, at most cap samples,
- * resampled as a reply is; 8 kHz frames are skipped. end: the file ends at len; else its last MP3_DECODE_BACKUP
- * bytes wait for what follows (a frame there may need its next header to be taken, a tag its rest). whole: a frame
- * past cap is cut to fit and the rest left out; else it stops before a frame that might not fit, for the next call.
- * *used: the bytes it's done with (the rest go first in the next call); *audio: those in frames that gave samples.
- * *truncated: samples were left out, cut (whole) or past MP3_DECODE_JUNK_MAX (or _TOTAL) without a frame (then the
- * rest isn't searched, in this call or any after it). deadline_us (0: none) stops it between frames: cut whole, the
- * rest left for the next call in pieces. *pcm_out NULL: out of memory. Otherwise the caller frees it, and 0 samples
- * from a whole file means it isn't MP3. */
-static size_t mp3_stream_run(mp3_stream_t *st, const uint8_t *mp3_start, size_t len, bool end, bool whole, size_t cap,
-                             int16_t **pcm_out, size_t *used, size_t *audio, bool *truncated, int64_t deadline_us)
+/* Decodes an MP3 in memory to MIC_RATE mono, at most cap samples, resampled as
+ * a reply is; 8 kHz frames are skipped. *truncated: samples were left out, past
+ * cap or past MP3_DECODE_JUNK_MAX (or _TOTAL) without a frame. *pcm_out NULL:
+ * out of memory. Otherwise the caller frees it, and 0 samples means it isn't MP3. */
+static size_t mp3_decode_buf(const uint8_t *mp3_start, size_t len, size_t cap, int16_t **pcm_out, bool *truncated,
+                             int64_t deadline_us = 0)
 {
     *pcm_out = nullptr;
-    *used = 0;
-    *audio = 0;
     *truncated = false;
     if (cap > SIZE_MAX / sizeof(int16_t)) {
         return 0;   /* more samples than memory holds: its size would wrap */
     }
-    /* Grown as samples land (1.5x, an exact fit if that fails), never cap up front: a busy board can't promise
-     * cap's contiguous PSRAM for a short sound. */
-    size_t out_cap = cap ? (len > 65536 ? 65536 : (len > 16000 ? len : 16000)) : 1;
-    if (out_cap > cap && cap) {
-        out_cap = cap;
+    if (len >= 128 && !memcmp(mp3_start + len - 128, "TAG", 3)) {
+        len -= 128;   /* an ID3v1 tag at the end: not audio, and it hides the last frame's end */
     }
-    int16_t *out = (int16_t *)psram_alloc(out_cap * sizeof(int16_t));
-    if (!out) {
+    mp3dec_t *dec = (mp3dec_t *)psram_alloc(sizeof(mp3dec_t));
+    int16_t *pcm = (int16_t *)psram_alloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t));
+    /* One frame resampled: never more than a stereo frame's count, and resample()'s 2. */
+    int16_t *frame = (int16_t *)psram_alloc((MINIMP3_MAX_SAMPLES_PER_FRAME + 2) * sizeof(int16_t));
+    int16_t *out = (int16_t *)psram_alloc((cap ? cap : 1) * sizeof(int16_t));
+    if (!dec || !pcm || !frame || !out) {
+        free(dec);
+        free(pcm);
+        free(frame);
+        free(out);
         return 0;
     }
-    size_t off = st->skip < len ? st->skip : len;   /* what's left of a tag the last piece began */
-    st->skip -= off;
-    size_t stop = len;   /* where the search ends */
-    if (end && len - off >= 128 && !memcmp(mp3_start + len - 128, "TAG", 3)) {
-        stop -= 128;   /* an ID3v1 tag at the end: not audio, and it hides the last frame's end */
-    }
-    size_t hold = end ? 0 : MP3_DECODE_BACKUP;
-    int frames = 0, skipped = 0;
-    size_t n = 0;
+    mp3dec_init(dec);
+    resampler_t rs;
+    int rate = 0, frames = 0, skipped = 0;
+    size_t off = 0, n = 0, gap = 0, junk = 0;
     /* The next tag: the search stops at it, so a frame just before it is taken as filling what's left (minimp3
      * takes one only if a header or the end follows), and the tag is skipped by its size, not searched. */
-    size_t tag_at = id3v2_next(mp3_start, off, stop);
+    size_t tag_at = id3v2_next(mp3_start, 0, len);
     int64_t t0 = now_us(), slice = t0;
     /* Bytes that produced no samples, searched or in a frame: past either limit the rest isn't searched. */
     auto no_samples = [&](size_t bytes) {
-        st->gap += bytes;
-        st->junk += bytes;
-        return (st->junked = st->gap > MP3_DECODE_JUNK_MAX || st->junk > MP3_DECODE_JUNK_TOTAL);
+        gap += bytes;
+        junk += bytes;
+        return (*truncated = gap > MP3_DECODE_JUNK_MAX || junk > MP3_DECODE_JUNK_TOTAL);
     };
-    while (off < stop && stop - off > hold && !st->junked && !*truncated) {
+    while (off < len && !*truncated) {
         int64_t now = now_us();
         if (deadline_us && now >= deadline_us) {
-            *truncated = whole;
+            *truncated = true;
             break;
         }
         /* Without this a long file holds core 0 from the idle task and everything below this priority. */
@@ -5572,14 +5646,8 @@ static size_t mp3_stream_run(mp3_stream_t *st, const uint8_t *mp3_start, size_t 
             slice = now_us();
         }
         if (off == tag_at) {
-            size_t tag = id3v2_size(mp3_start + off, stop - off);
-            if (tag > stop - off) {
-                st->skip = end ? 0 : tag - (stop - off);   /* its rest comes with what follows */
-                off = stop;
-                break;
-            }
-            off += tag;
-            tag_at = id3v2_next(mp3_start, off, stop);
+            off += id3v2_size(mp3_start + off, len - off);
+            tag_at = id3v2_next(mp3_start, off, len);
             continue;
         }
         size_t limit = tag_at;
@@ -5587,14 +5655,12 @@ static size_t mp3_stream_run(mp3_stream_t *st, const uint8_t *mp3_start, size_t 
         mp3dec_frame_info_t info;
         /* The header alone first: 8 kHz (MPEG-2.5) frames are skipped, never decoded (sound.play asks
          * for 11 kHz or more). */
-        int found = mp3dec_decode_frame(&st->dec, mp3_start + off, window, nullptr, &info);
+        int found = mp3dec_decode_frame(dec, mp3_start + off, window, nullptr, &info);
         if (!info.frame_bytes) {
             break;
         }
         size_t step = info.frame_bytes;
-        /* A window with no frame and more after it, in this piece or the next: the next window starts
-         * MP3_DECODE_BACKUP back, so a frame this one cut off is whole in it. */
-        if (!found && step == (size_t)window && (off + window < limit || (!end && off + window == stop))) {
+        if (!found && step == (size_t)window && window == MP3_DECODE_WINDOW && off + window < limit) {
             step = window - MP3_DECODE_BACKUP;
         }
         size_t searched = found ? (size_t)info.frame_offset : step;
@@ -5614,11 +5680,8 @@ static size_t mp3_stream_run(mp3_stream_t *st, const uint8_t *mp3_start, size_t 
             }
             continue;
         }
-        if (!whole && n && n + (size_t)found * MIC_RATE / info.hz + 2 > cap) {
-            break;   /* it might not fit: it starts the next call */
-        }
         window = limit - off < MP3_DECODE_WINDOW ? (int)(limit - off) : MP3_DECODE_WINDOW;
-        int samples = mp3dec_decode_frame(&st->dec, mp3_start + off, window, st->pcm, &info);
+        int samples = mp3dec_decode_frame(dec, mp3_start + off, window, pcm, &info);
         if (!info.frame_bytes) {
             break;
         }
@@ -5629,60 +5692,32 @@ static size_t mp3_stream_run(mp3_stream_t *st, const uint8_t *mp3_start, size_t 
             }
             continue;
         }
-        st->gap = 0;
+        gap = 0;
         frames++;
-        *audio += info.frame_bytes;
         if (info.channels == 2) {
             for (int k = 0; k < samples; k++) {
-                st->pcm[k] = (st->pcm[2 * k] + st->pcm[2 * k + 1]) / 2;
+                pcm[k] = (pcm[2 * k] + pcm[2 * k + 1]) / 2;
             }
         }
-        if (st->rate != info.hz) {
-            st->rate = info.hz;
-            resampler_init(&st->rs, info.hz, MIC_RATE);
+        if (rate != info.hz) {
+            rate = info.hz;
+            resampler_init(&rs, info.hz, MIC_RATE);
         }
-        size_t got = resample(&st->rs, st->pcm, samples, st->frame);
+        size_t got = resample(&rs, pcm, samples, frame);
         if (got > cap - n) {
             got = cap - n;
             *truncated = true;
         }
-        if (n + got > out_cap) {
-            size_t grown = out_cap + out_cap / 2;
-            if (grown < n + got) {
-                grown = n + got;
-            }
-            if (grown > cap) {
-                grown = cap;
-            }
-            int16_t *fit = (int16_t *)heap_caps_realloc(out, grown * sizeof(int16_t),
-                                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (!fit && grown > n + got) {
-                grown = n + got;   /* fragmented PSRAM: exact fit may still land */
-                fit = (int16_t *)heap_caps_realloc(out, grown * sizeof(int16_t),
-                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            }
-            if (!fit) {
-                ESP_LOGW(TAG, "mp3 decode: no %u B PSRAM block", (unsigned)(grown * sizeof(int16_t)));
-                free(out);
-                return 0;
-            }
-            out = fit;
-            out_cap = grown;
-        }
-        memcpy(out + n, st->frame, got * sizeof(int16_t));
+        memcpy(out + n, frame, got * sizeof(int16_t));
         n += got;
     }
-    if (st->junked) {
-        *truncated = true;
-        off = len;   /* the rest isn't searched */
-    } else if (off >= stop) {
-        off = len;   /* an ID3v1 tag at the end goes with it */
-    }
-    *used = off;
-    ESP_LOGI(TAG, "mp3 decode: %u of %u bytes, %d frames at %d Hz (%d at 8 kHz skipped) -> %u samples (%.2f s%s) in %lld ms",
-             (unsigned)off, (unsigned)len, frames, st->rate, skipped, (unsigned)n, n / (double)MIC_RATE,
-             *truncated ? ", cut" : "", (now_us() - t0) / 1000);
-    if (n && n < out_cap) {
+    ESP_LOGI(TAG, "mp3 decode: %u bytes, %d frames at %d Hz (%d at 8 kHz skipped) -> %u samples (%.2f s%s) in %lld ms",
+             (unsigned)len, frames, rate, skipped, (unsigned)n, n / (double)MIC_RATE, *truncated ? ", cut" : "",
+             (now_us() - t0) / 1000);
+    free(dec);
+    free(pcm);
+    free(frame);
+    if (n && n < cap) {
         int16_t *fit = (int16_t *)heap_caps_realloc(out, n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (fit) {
             out = fit;
@@ -5692,103 +5727,44 @@ static size_t mp3_stream_run(mp3_stream_t *st, const uint8_t *mp3_start, size_t 
     return n;
 }
 
-/* Decodes a whole MP3 in memory, at most cap samples, as mp3_stream_run says. */
-static size_t mp3_decode_buf(const uint8_t *mp3_start, size_t len, size_t cap, int16_t **pcm_out, bool *truncated,
-                             int64_t deadline_us = 0)
-{
-    *pcm_out = nullptr;
-    *truncated = false;
-    mp3_stream_t *st = (mp3_stream_t *)psram_alloc(sizeof(mp3_stream_t));
-    if (!st) {
-        return 0;
-    }
-    mp3_stream_init(st);
-    size_t used, audio;
-    size_t n = mp3_stream_run(st, mp3_start, len, true, true, cap, pcm_out, &used, &audio, truncated, deadline_us);
-    free(st);
-    return n;
-}
-
 struct decode_t {
     TaskHandle_t caller;
-    mp3_stream_t *st;   /* a piece of this stream; NULL: a whole file */
     const uint8_t *mp3;
     size_t len, cap;
-    bool end;
     int16_t *pcm;
-    size_t n, used, audio;
+    size_t n;
     bool truncated;
     int64_t deadline_us;
 };
 
 /* minimp3 wants ~16 KB of stack, more than its callers have: a task of its
- * own, its stack in PSRAM, below the network's priority. d->pcm stays NULL if it can't start. */
-static void decode_in_task(decode_t *d)
+ * own, its stack in PSRAM, below the network's priority. */
+extern "C" size_t muse_chat_mp3_decode(const uint8_t *mp3, size_t len, size_t max_frames, int16_t **pcm_out,
+                                       bool *truncated, int64_t deadline_us)
 {
+    decode_t d = { xTaskGetCurrentTaskHandle(), mp3, len, max_frames, nullptr, 0, false, deadline_us };
+    *pcm_out = nullptr;
+    if (truncated) {
+        *truncated = false;
+    }
     auto body = [](void *arg) {
         auto *d = (decode_t *)arg;
-        if (d->st) {
-            d->n = mp3_stream_run(d->st, d->mp3, d->len, d->end, false, d->cap, &d->pcm, &d->used, &d->audio,
-                                  &d->truncated, d->deadline_us);
-        } else {
-            d->n = mp3_decode_buf(d->mp3, d->len, d->cap, &d->pcm, &d->truncated, d->deadline_us);
-        }
+        d->n = mp3_decode_buf(d->mp3, d->len, d->cap, &d->pcm, &d->truncated, d->deadline_us);
         xTaskNotifyGive(d->caller);
         vTaskSuspend(NULL);   /* the caller deletes it, which frees the PSRAM stack */
     };
     TaskHandle_t task;
-    if (xTaskCreatePinnedToCoreWithCaps(body, "mp3_decode", 32 * 1024, d, MP3_DECODE_PRIORITY, &task, 0,
+    if (xTaskCreatePinnedToCoreWithCaps(body, "mp3_decode", 32 * 1024, &d, MP3_DECODE_PRIORITY, &task, 0,
                                         MALLOC_CAP_SPIRAM) != pdPASS) {
-        return;
+        return 0;
     }
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     vTaskDeleteWithCaps(task);
-}
-
-static_assert(MP3_DECODE_BACKUP == MUSE_CHAT_MP3_HOLD, "muse_chat.h promises callers this hold");
-
-struct muse_chat_mp3_stream {
-    mp3_stream_t st;
-};
-
-extern "C" muse_chat_mp3_stream_t *muse_chat_mp3_stream_new(void)
-{
-    auto *stream = (muse_chat_mp3_stream_t *)psram_alloc(sizeof(muse_chat_mp3_stream_t));
-    if (stream) {
-        mp3_stream_init(&stream->st);
+    *pcm_out = d.pcm;
+    if (truncated) {
+        *truncated = d.truncated;
     }
-    return stream;
-}
-
-extern "C" void muse_chat_mp3_stream_free(muse_chat_mp3_stream_t *stream)
-{
-    free(stream);
-}
-
-extern "C" size_t muse_chat_mp3_stream_decode(muse_chat_mp3_stream_t *stream, const uint8_t *mp3, size_t len, bool end,
-                                              size_t max_frames, int16_t **pcm, muse_chat_mp3_progress_t *progress,
-                                              int64_t deadline_us)
-{
-    decode_t d = {};
-    d.caller = xTaskGetCurrentTaskHandle();
-    d.st = &stream->st;
-    d.mp3 = mp3;
-    d.len = len;
-    d.cap = max_frames;
-    d.end = end;
-    d.deadline_us = deadline_us;
-    decode_in_task(&d);
-    *pcm = d.pcm;
-    progress->used = d.pcm ? d.used : 0;
-    progress->audio = d.pcm ? d.audio : 0;
-    progress->skip = stream->st.skip;
-    progress->junk = stream->st.junked;
-    return d.pcm ? d.n : 0;
-}
-
-extern "C" void muse_chat_mp3_stream_skipped(muse_chat_mp3_stream_t *stream, size_t n)
-{
-    stream->st.skip -= n < stream->st.skip ? n : stream->st.skip;
+    return d.n;
 }
 
 /* Bench test: decodes the embedded test_reply.mp3 exactly as a reply is decoded. */
@@ -5796,12 +5772,5 @@ extern "C" size_t muse_chat_mp3_selftest(int16_t **pcm_out)
 {
     extern const uint8_t mp3_start[] asm("_binary_test_reply_mp3_start");
     extern const uint8_t mp3_end[] asm("_binary_test_reply_mp3_end");
-    decode_t d = {};
-    d.caller = xTaskGetCurrentTaskHandle();
-    d.mp3 = mp3_start;
-    d.len = (size_t)(mp3_end - mp3_start);
-    d.cap = MIC_RATE * 10;
-    decode_in_task(&d);
-    *pcm_out = d.pcm;
-    return d.n;
+    return muse_chat_mp3_decode(mp3_start, (size_t)(mp3_end - mp3_start), MIC_RATE * 10, pcm_out, nullptr, 0);
 }

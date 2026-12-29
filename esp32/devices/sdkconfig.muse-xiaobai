@@ -1,0 +1,44 @@
+# Xiaobai v1 overlay: load after sdkconfig.muse-m5stack-stackchan and
+# sdkconfig.muse-cjk-noto-tc. Spoken replies via a self-hosted
+# EdgeTTS (zh-TW-HsiaoChenNeural) and
+# spoken programmatic text turns. No wake word (
+# screen tap wakes instead, executorch model not loaded at boot);
+# tap-to-talk continuous conversation (30 s no speech -> standby,
+# tap again ends it).
+#
+# CONFIG_MUSE_TTS_TOKEN is deliberately empty here: the token lives only
+# on your TTS host. Fill it in a
+# private fragment at build time; never commit it, and never share a
+# build that contains it.
+CONFIG_MUSE_UI_TEXT_TURN=y
+CONFIG_MUSE_TTS_URL="https://tts.example.com/tts"
+CONFIG_MUSE_TTS_TOKEN=""
+CONFIG_MUSE_VOICE_NOTE_TOGGLE=y
+CONFIG_MUSE_XIAOBAI_TAP_CONVERSATION=y
+CONFIG_MUSE_DEFAULT_VOLUME=100
+# 30 s without speech -> standby (was one minute), implemented
+# in the tap conversation (muse_voice.c), not this realtime symbol
+# (realtime voice is not enabled; kept so enabling it inherits 30 s).
+CONFIG_MUSE_REALTIME_VOICE_IDLE_S=30
+# v2.14 tearing: internal DMA staging, NOT PSRAM DMA. v2.13
+# (fb_count 1 + WHEN_EMPTY + snapshot, PSRAM DMA) still tore on device
+# (2026-12-28 14:14 capture 004, band y107-134): DMA writing RGB565
+# straight into PSRAM under Wi-Fi/LVGL load loses/splices data inside
+# the frame buffer (esp32-camera README warns exactly this for
+# YUV/RGB to PSRAM, worse with Wi-Fi on), and PSRAM mode has no
+# in_suc_eof integrity count. With PSRAM DMA off, DMA lands in an
+# internal ring and cam_task memcpy's each half-buffer to the PSRAM
+# fb on EOF; a short frame is dropped (FB-SIZE), never spliced.
+# DMA_BUFFER_SIZE_MAX is a cap, not the allocation: esp32-camera
+# 2.2.0 ll_cam_calc_rgb_dma rounds down to whole half-buffers.
+# QVGA/VGA (line 640/1280B, node 3840B): cap 8192 -> half 3840,
+# ring 7680B internal. Cap 32768 would allocate 30720B contiguous
+# internal DMA RAM; heartbeat 2026-12-28 shows int free ~29K,
+# largest block ~21K, dma largest ~21K, so 32768 cannot allocate
+# (that was the v2.6 ESP_FAIL at the 32 KB default). Cap 16384 ->
+# 15360B fits the idle largest block but is held for good once the
+# camera inits, leaving internal heap too tight under voice/Wi-Fi.
+# 8192/7680B is the feasible staging size; PCLK divider + LVGL
+# flush pause during capture (xb_camera.c) widen its time window.
+# CONFIG_CAMERA_PSRAM_DMA is not set
+CONFIG_CAMERA_DMA_BUFFER_SIZE_MAX=8192

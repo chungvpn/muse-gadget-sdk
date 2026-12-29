@@ -41,6 +41,7 @@
 #include "muse_settings.h"
 #include "muse_state.h"
 #include "muse_text.h"
+#include "muse_tts_edgetts.h"
 #include "muse_ui.h"
 #include "muse_voice.h"
 #include "muse_wifi.h"
@@ -137,7 +138,9 @@ void muse_app_run(const muse_board_t *board)
 #if CONFIG_MUSE_AVATAR_SYNC
     muse_avatar_start();
 #elif CONFIG_MUSE_PIXEL_AVATAR
+    ESP_LOGI(TAG, "bootmark: avatar start");
     muse_pixel_avatar_start();   /* the avatar face's pixel pack (no avatar sync) */
+    ESP_LOGI(TAG, "bootmark: avatar started");
 #endif
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
 #if CONFIG_MUSE_LATEST_REPLY
@@ -158,7 +161,13 @@ void muse_app_run(const muse_board_t *board)
 #if CONFIG_MUSE_VIDEO_WIFI
     muse_video_wifi_start();
 #endif
-    ESP_ERROR_CHECK(muse_ui_start());
+    /* Xiaobai v2.4: a display that fails to start must not abort-loop the
+     * whole gadget (2026-12-27: LVGL task alloc fail -> reboot loop).
+     * Voice/link keep running headless; the failure stays in the log. */
+    esp_err_t ui_rc = muse_ui_start();
+    if (ui_rc != ESP_OK) {
+        ESP_LOGE(TAG, "UI unavailable (%s); continuing headless", esp_err_to_name(ui_rc));
+    }
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     /* After muse_ui_start(): ST7701S 9-bit SPI init bit-bangs and releases
      * GPIO41/48 during display_start(), so SX1262 SPI3_HOST claims them after. */
@@ -166,12 +175,15 @@ void muse_app_run(const muse_board_t *board)
 #endif
     ESP_LOGI(TAG, "UI built: free internal %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     muse_boot_mark("ui_built");
+    ESP_LOGI(TAG, "bootmark: ui built, avatar first frame drawable");
 #if CONFIG_MUSE_HEAP_WATCH
     muse_heapwatch_start();   /* bench only */
 #endif
 
     QueueHandle_t q = xQueueCreate(16, sizeof(muse_input_event_t));
+    ESP_LOGI(TAG, "bootmark: input/wakeword init start");
     ESP_ERROR_CHECK(muse_input_start(q));
+    ESP_LOGI(TAG, "bootmark: input/wakeword init done");
 
     /* Start audio first: its I2S DMA buffers need internal RAM, which
      * Link's Wi-Fi and TLS take as they come up. Started later, the codec
@@ -192,6 +204,7 @@ void muse_app_run(const muse_board_t *board)
     }
 
     muse_f2_boot();   /* the F2 flash check, when armed (muse_f2.h) */
+    muse_tts_edgetts_init();   /* spoken replies, when an endpoint is configured */
     muse_chat_start();
     /* Home Link owns the radios; these just hand it the saved settings. */
     muse_wifi_apply();

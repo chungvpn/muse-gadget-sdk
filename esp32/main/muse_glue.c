@@ -34,6 +34,7 @@
 #include <string.h>
 
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_netif.h"
@@ -1072,6 +1073,18 @@ void muse_glue_start(void) {
 void muse_glue_storage_ready(void) {
     muse_ble_set_name(identity_ble_name());
     xEventGroupSetBits(s_ready, BIT_STORAGE);
+}
+
+void muse_glue_wait_ui_ready(int timeout_ms) {
+    /* Bounded: SAFE mode / a stuck UI must never hold the radios forever. */
+    if (xEventGroupWaitBits(s_ready, BIT_MUSE, pdFALSE, pdTRUE,
+                            pdMS_TO_TICKS(timeout_ms)) & BIT_MUSE) {
+        ESP_LOGI(TAG, "UI up before radios: internal free %u largest %u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    } else {
+        ESP_LOGW(TAG, "UI not up in %d ms; starting radios anyway", timeout_ms);
+    }
 }
 
 /* Link's own console lines on the Muse console: the device session's ping,
