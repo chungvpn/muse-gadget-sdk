@@ -35,9 +35,9 @@ flowchart LR
   - ⚠️ **距離限制約 1.2 米內，玩玩可以，不實用**，不能當正式遙控器
 - SD 卡：紅外線碼庫、存放設定
 
-## 韌體紀律
+## 開源韌體
 
-韌體三位伙伴審查過才刷進小白，穩定才上線。最新原始碼 v2.27，建置與
-設定見 repo 根目錄 README。
+韌體在 GitHub 公開，自行刷機、自由下載，程式碼公開歡迎取用。最新
+原始碼 v2.27，建置與設定見 repo 根目錄 README。
 
 GitHub: https://github.com/chungvpn/muse-gadget-sdk （分支 `m5stack-stackchan`）
