@@ -20,6 +20,8 @@ static int s_sccb_port = 1;
 static bool (*s_display_lock)(int timeout_ms);
 static void (*s_display_unlock)(void);
 static bool (*s_preview)(const uint8_t *rgb565, int width, int height);
+static bool (*s_live_preview)(const uint8_t *rgb565, int width, int height,
+                              int remaining_ms);
 
 /* v2.8 jpeg sizing: re-encode at worse quality until the jpeg fits the
  * 90 KB target (base64 then stays near 120 KB on the wire); the hard
@@ -193,6 +195,7 @@ esp_err_t xb_camera_init(const xb_camera_config_t *cfg)
         s_display_lock = cfg->display_lock;
         s_display_unlock = cfg->display_unlock;
         s_preview = cfg->preview;
+        s_live_preview = cfg->live_preview;
     }
     if (s_init) return ESP_OK;
     if (!s_mutex) {
@@ -204,6 +207,7 @@ esp_err_t xb_camera_init(const xb_camera_config_t *cfg)
         s_display_lock = cfg->display_lock;
         s_display_unlock = cfg->display_unlock;
         s_preview = cfg->preview;
+        s_live_preview = cfg->live_preview;
     }
     return init_at(XB_RES_QVGA);   /* QVGA stays the default */
 }
@@ -284,7 +288,8 @@ xb_cam_err_t xb_camera_capture(const xb_capture_params_t *params,
     if (!params || !out) return XB_CAM_INVALID_PARAM;
     memset(out, 0, sizeof(*out));
     if (params->jpeg_quality < 1 || params->jpeg_quality > 63 ||
-        params->warmup_frames < 0 || params->warmup_frames > 5) {
+        params->warmup_frames < 0 || params->warmup_frames > 5 ||
+        params->preview_ms < 0 || params->preview_ms > 30000) {
         return XB_CAM_INVALID_PARAM;
     }
     if (!s_init) return XB_CAM_INIT_FAIL;
@@ -321,10 +326,77 @@ xb_cam_err_t xb_camera_capture(const xb_capture_params_t *params,
         }
     }
 
+    /* Live preview (Mason 2026-12-31): show the camera view for
+     * preview_ms before taking the shot, so the user can confirm
+     * they are in frame. The display lock is RELEASED for the whole
+     * preview -- holding it would freeze LVGL flush and the preview
+     * would never reach the panel. Preview frames may tear under
+     * DMA/LVGL contention; that is cosmetic here. The real frame
+     * below re-acquires the lock and discards warmup frames, so the
+     * captured photo keeps the v2.14 tearing protection.
+     * Throttled to ~8 fps (external review 2026-12-31: 5-8 fps is
+     * plenty to check framing): a full-panel LVGL flush per frame is the
+     * bottleneck, and faster only burns SPI/PSRAM bandwidth.
+     * No extra frame buffer: frames are shown straight from the
+     * single camera fb and returned immediately. */
+    if (params->preview_ms > 0 && s_live_preview) {
+        if (display_locked) {
+            s_display_unlock();
+            display_locked = false;
+        }
+        int64_t pv_t0 = esp_timer_get_time();
+        int64_t deadline = pv_t0 + (int64_t)params->preview_ms * 1000;
+        int frames = 0;
+        ESP_LOGI(TAG, "live preview %d ms start, heap int free=%u psram free=%u",
+                 params->preview_ms,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        while (esp_timer_get_time() < deadline) {
+            int64_t frame_t0 = esp_timer_get_time();
+            camera_fb_t *pfb = esp_camera_fb_get();
+            if (!pfb) {
+                ESP_LOGW(TAG, "live preview frame timeout, stopping preview");
+                break;
+            }
+            int remaining = (int)((deadline - esp_timer_get_time()) / 1000);
+            bool keep = true;
+            if (pfb->len >= (size_t)pfb->width * pfb->height * 2) {
+                keep = s_live_preview(pfb->buf, pfb->width, pfb->height,
+                                      remaining > 0 ? remaining : 0);
+                frames++;
+            }
+            esp_camera_fb_return(pfb);
+            if (!keep) break;
+            /* ~8 fps cap */
+            int64_t spent_ms = (esp_timer_get_time() - frame_t0) / 1000;
+            if (spent_ms < 125)
+                vTaskDelay(pdMS_TO_TICKS((uint32_t)(125 - spent_ms)));
+        }
+        out->preview_frames = frames;
+        out->preview_ms = (esp_timer_get_time() - pv_t0) / 1000;
+        ESP_LOGI(TAG, "live preview done: %d frames in %lld ms (%.1f fps), heap int free=%u psram free=%u",
+                 frames, (long long)out->preview_ms,
+                 out->preview_ms ? frames * 1000.0 / (double)out->preview_ms : 0.0,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+        /* Re-acquire the flush pause for warmup + real frame grab. */
+        if (s_display_lock && s_display_unlock) {
+            display_locked = s_display_lock(200);
+            ESP_LOGI(TAG, "LVGL flush pause after preview: %s",
+                     display_locked ? "held" : "timeout, proceeding unlocked");
+        }
+        t0 = esp_timer_get_time();  /* capture_ms excludes preview */
+    }
+
     /* Warmup: at least 4 frames discarded (exposure settles) even if
      * the caller asked for fewer. With fb_count 1 + WHEN_EMPTY each
      * discard waits for a fresh complete frame. */
-    int warmup = params->warmup_frames < XB_MIN_WARMUP_FRAMES
+    /* After a live preview the sensor has been running for seconds
+     * and exposure is settled, but still discard at least 1 frame:
+     * the first frame after re-acquiring the flush pause can be torn
+     * (review 2026-12-31). Without preview, keep at-least-4. */
+    int warmup = out->preview_frames > 0 ? 1
+        : params->warmup_frames < XB_MIN_WARMUP_FRAMES
         ? XB_MIN_WARMUP_FRAMES : params->warmup_frames;
     for (int i = 0; i < warmup; i++) {
         fb = esp_camera_fb_get();

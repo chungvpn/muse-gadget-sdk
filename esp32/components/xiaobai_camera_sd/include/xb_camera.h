@@ -45,6 +45,14 @@ typedef struct {
      * copies what it shows; the snapshot is freed on return. Return
      * true if shown. NULL = no preview. */
     bool (*preview)(const uint8_t *rgb565, int width, int height);
+    /* Live preview before capture (Mason 2026-12-31): called with each
+     * preview frame while preview_ms runs, so the user can see whether
+     * they are in frame before the shot. remaining_ms counts down to
+     * the capture. The frame is only valid during the call; copy what
+     * is shown. Return false to stop previewing early (capture still
+     * proceeds). NULL = no live preview. */
+    bool (*live_preview)(const uint8_t *rgb565, int width, int height,
+                         int remaining_ms);
 } xb_camera_config_t;
 
 typedef struct {
@@ -52,6 +60,8 @@ typedef struct {
     int jpeg_quality;    /* 1..63, lower = better (esp32-camera convention) */
     int warmup_frames;   /* 0..5, discarded before the real frame */
     int timeout_ms;      /* overall capture budget, 0 = default 3000 */
+    int preview_ms;      /* live preview before the shot, 0 = none,
+                            max 30000; frames shown via live_preview */
 } xb_capture_params_t;
 
 typedef struct {
@@ -63,6 +73,8 @@ typedef struct {
     int64_t encode_ms;   /* software JPEG encode */
     int64_t timestamp_ms;
     bool preview_shown;  /* v2.15: frozen preview was put on screen */
+    int preview_frames;  /* live preview frames shown before the shot */
+    int64_t preview_ms;  /* live preview wall time actually run */
 } xb_capture_result_t;
 
 esp_err_t xb_camera_init(const xb_camera_config_t *cfg);

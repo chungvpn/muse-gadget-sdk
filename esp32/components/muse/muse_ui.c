@@ -170,6 +170,24 @@ static const char *TAG = "muse_ui";
 #define COLOR_ACCENT 0xa77dff
 #define COLOR_DOT_OFF 0x464646   /* white on, #464646 off */
 #define COLOR_DOT_ON 0xffffff
+#define COLOR_XIAOBAI_FACE_BG 0x000000 /* Kawaii pure-black bg, as upstream; backdrop matches */
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+/* Reply layout backdrop: force the dark canvas colour with no LVGL
+ * theme card styling (radius/border/pad) leaking through. v2.31 on
+ * device: shrunk face exposed a green backdrop and the reply page
+ * sat in a blue rounded bubble -- theme styles on the tile/label,
+ * not the dark colour set for the fullscreen canvas. Local styles
+ * here win over the theme for every reply surface. */
+static void xiaobai_dark_backdrop(lv_obj_t *o)
+{
+    lv_obj_set_style_bg_color(o, lv_color_hex(COLOR_XIAOBAI_FACE_BG), 0);
+    lv_obj_set_style_bg_opa(o, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(o, 0, 0);
+    lv_obj_set_style_border_width(o, 0, 0);
+    lv_obj_set_style_pad_all(o, 0, 0);
+    lv_obj_set_style_shadow_width(o, 0, 0);
+}
+#endif
 #define COLOR_LIT 0xf2efff
 #define COLOR_APPROVAL 0x3fe0d0     /* Muse waits for the owner's OK: unlike busy's amber working accent */
 #define COLOR_NO_CREDITS 0xff6e6e
@@ -193,7 +211,14 @@ static int s_w, s_h;
 static bool s_small;
 static bool s_tall;         /* compact, with room above and below Muse (StickS3) */
 static bool s_long;         /* tall enough for a page of the reply under Muse */
-static int s_canvas_px;     /* Muse's size on screen */
+static int s_canvas_px;     /* Muse's size on screen (canvas height) */
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+/* Xiaobai's Kawaii face is a 320x240 design: the canvas is 4:3, full
+ * panel at s_canvas_px == s_h, no side bands. */
+static int canvas_w(int px) { return px * 4 / 3; }
+#else
+static int canvas_w(int px) { return px; }
+#endif
 static int s_dy;            /* full layout: offset from a 466 px tall screen */
 static lv_indev_t *s_indev;
 static lv_obj_t *s_tv;
@@ -1191,14 +1216,14 @@ static void muse_image_init(void)
 {
     s_muse_src.header.magic = LV_IMAGE_HEADER_MAGIC;
     s_muse_src.header.cf = STRIP_FORMAT;
-    s_muse_src.header.w = s_canvas_px;
+    s_muse_src.header.w = canvas_w(s_canvas_px);
     s_muse_src.header.h = s_canvas_px;
-    s_muse_src.header.stride = s_canvas_px * sizeof(uint16_t);
+    s_muse_src.header.stride = canvas_w(s_canvas_px) * sizeof(uint16_t);
     s_muse_src.data = (const uint8_t *)&s_muse_src;   /* LVGL skips sources without data */
     muse_pixel_set_size(s_canvas_px);
 
     for (int i = 0; i < STRIPS; i++) {
-        s_strips[i] = lv_draw_buf_create(s_canvas_px, STRIP_ROWS, STRIP_FORMAT, LV_STRIDE_AUTO);
+        s_strips[i] = lv_draw_buf_create(canvas_w(s_canvas_px), STRIP_ROWS, STRIP_FORMAT, LV_STRIDE_AUTO);
         assert(s_strips[i]);
     }
     lv_image_decoder_t *dec = lv_image_decoder_create();
@@ -1268,9 +1293,22 @@ static void invalidate_muse(void)
     }
     return;
 #endif
-    int size = (int)s_muse_src.header.w;
-    bool direct = muse_pixel_cell_rgb565 && size >= MUSE_PX_W;
-    if (!s_cells || size < MUSE_PX_W || (!direct && !s_cell_row)) {
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    /* Xiaobai's Kawaii face is a fully animated procedural render, not
+     * a coarse cell grid: sparkles, notes and anti-aliased edges move
+     * inside a cell without changing its centre sample, so the
+     * dirty-cell path below leaves white trails behind them, and
+     * background cells whose centre never changes are never redrawn
+     * (the blue backdrop showed through instead of the dark canvas
+     * background, v2.30 on device). Redraw the whole canvas every
+     * frame; it is one 320x240 strip-decoded blit at frame_ms. */
+    lv_obj_invalidate(s_canvas);
+    return;
+#endif
+    int size_w = (int)s_muse_src.header.w;
+    int size_h = (int)s_muse_src.header.h;
+    bool direct = muse_pixel_cell_rgb565 && size_w >= MUSE_PX_W && size_h >= MUSE_PX_H;
+    if (!s_cells || size_w < MUSE_PX_W || size_h < MUSE_PX_H || (!direct && !s_cell_row)) {
         /* A sub-64 px canvas skips grid cells, so representative sampling is
          * not meaningful (and a rounded-up sample can lie past the row). */
         lv_obj_invalidate(s_canvas);
@@ -1280,13 +1318,13 @@ static void invalidate_muse(void)
     int n = 0;
     for (int cy = 0; cy < MUSE_PX_H; cy++) {
         if (!direct) {
-            int32_t y = cell_px(cy, size);
-            muse_pixel_scale(s_cell_row, size, 0, size - 1, y, y);
+            int32_t y = cell_px(cy, size_h);
+            muse_pixel_scale(s_cell_row, size_w, 0, size_w - 1, y, y);
         }
         uint16_t *last = &s_cells[cy * MUSE_PX_W];
         int x1 = -1, x2 = -1;
         for (int cx = 0; cx < MUSE_PX_W; cx++) {
-            uint16_t c = direct ? muse_pixel_cell_rgb565(cx, cy) : s_cell_row[cell_px(cx, size)];
+            uint16_t c = direct ? muse_pixel_cell_rgb565(cx, cy) : s_cell_row[cell_px(cx, size_w)];
             if (c != last[cx] || !s_cells_valid) {
                 last[cx] = c;
                 x1 = x1 < 0 ? cx : x1;
@@ -1299,7 +1337,7 @@ static void invalidate_muse(void)
     }
     s_cells_valid = true;
 
-    int64_t merge_cells = (int64_t)DIRTY_MERGE_PX * MUSE_PX_W * MUSE_PX_H / (size * size);
+    int64_t merge_cells = (int64_t)DIRTY_MERGE_PX * MUSE_PX_W * MUSE_PX_H / (size_w * size_h);
     while (n > 1) {
         int best = 0;
         int32_t best_cost = INT32_MAX;
@@ -1325,10 +1363,10 @@ static void invalidate_muse(void)
     lv_obj_get_coords(s_canvas, &at);
     for (int i = 0; i < n; i++) {
         lv_area_t a = {
-            at.x1 + cell_px(r[i].x1, size),
-            at.y1 + cell_px(r[i].y1, size),
-            at.x1 + cell_px(r[i].x2 + 1, size) - 1,
-            at.y1 + cell_px(r[i].y2 + 1, size) - 1,
+            at.x1 + cell_px(r[i].x1, size_w),
+            at.y1 + cell_px(r[i].y1, size_h),
+            at.x1 + cell_px(r[i].x2 + 1, size_w) - 1,
+            at.y1 + cell_px(r[i].y2 + 1, size_h) - 1,
         };
         lv_obj_invalidate_area(s_canvas, &a);
     }
@@ -1636,7 +1674,8 @@ static int caption_band_h(void)
 #elif CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
 /* v2.7 (Mason): caption band flush with the bottom (-2) so it stops
  * covering the mouth; one CJK line, 20 px tall, top edge at 218 px on
- * the 240 px panel, mouth lower edge 210 px. */
+ * the 240 px panel. Fullscreen Kawaii mouth bottom is ~208 px at its
+ * widest (yawn), ~196 px speaking, so the band stays clear of it. */
 #define SMALL_BAND_W s_w
 #define SMALL_BAND_Y (-2)
 #else
@@ -1810,12 +1849,12 @@ static void build_speaker(lv_obj_t *face, int x, int y)
 
 static void set_canvas_px(int px)
 {
-    if ((int)s_muse_src.header.w == px) {
+    if ((int)s_muse_src.header.h == px) {
         return;
     }
-    s_muse_src.header.w = px;
+    s_muse_src.header.w = canvas_w(px);
     s_muse_src.header.h = px;
-    s_muse_src.header.stride = px * sizeof(uint16_t);
+    s_muse_src.header.stride = canvas_w(px) * sizeof(uint16_t);
     muse_pixel_set_size(px);
     lv_image_set_src(s_canvas, &s_muse_src);   /* picks up the new size */
 }
@@ -1831,7 +1870,7 @@ static void move_muse_t(void *obj, int32_t t)
 /* Eases Muse to `px` centred at `y`, from wherever it is now. */
 static void move_muse(int px, int y)
 {
-    s_from_px = s_muse_src.header.w;
+    s_from_px = s_muse_src.header.h;
     s_from_y = s_muse_y;
     s_to_px = px;
     s_to_y = y;
@@ -2459,6 +2498,13 @@ static void build_answer(lv_obj_t *face, int ring_in)
     ESP_LOGI(TAG, "reply pages: %d x %d heard", s_answers[ANSWER_HEARD].cols, s_answers[ANSWER_HEARD].lines);
 
     s_reply_lbl = make_label(face, font, COLOR_CAPTION);
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    /* Reply page on the same dark backdrop, not a theme bubble;
+     * text stays COLOR_CAPTION on black (readable, face above
+     * it is not covered beyond the page box). */
+    xiaobai_dark_backdrop(s_reply_lbl);
+    lv_obj_set_style_pad_all(s_reply_lbl, 6, 0);
+#endif
     lv_obj_set_style_text_line_space(s_reply_lbl, CAPTION_LINE_SPACE, 0);
     /* Pages come wrapped to fit; the transcript while thinking doesn't. */
     lv_label_set_long_mode(s_reply_lbl, LV_LABEL_LONG_MODE_WRAP);
@@ -2812,11 +2858,11 @@ static void build_screen(void)
 #endif
     lv_obj_t *scr = lv_screen_active();
 #if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
-    muse_theme_set_style_bg_color(scr, lv_color_hex(0xffffff), 0); /* face white (Pickle pack) */
+    xiaobai_dark_backdrop(scr); /* Kawaii dark backdrop, reply layout too */
 #else
     muse_theme_set_style_bg_color(scr, lv_color_black(), 0);
-#endif
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+#endif
     lv_obj_remove_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
     lv_obj_t *face = scr;
@@ -2824,11 +2870,11 @@ static void build_screen(void)
         /* Swipe left from Muse for settings. */
         s_tv = lv_tileview_create(scr);
 #if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
-        muse_theme_set_style_bg_color(s_tv, lv_color_hex(0xffffff), 0);
+        xiaobai_dark_backdrop(s_tv);
 #else
         muse_theme_set_style_bg_color(s_tv, lv_color_black(), 0);
-#endif
         lv_obj_set_style_bg_opa(s_tv, LV_OPA_COVER, 0);
+#endif
         lv_obj_set_scrollbar_mode(s_tv, LV_SCROLLBAR_MODE_OFF);
         bool left_pages = s_home;   /* pages left of the face or home */
 #if CONFIG_MUSE_LATEST_REPLY
@@ -2857,13 +2903,14 @@ static void build_screen(void)
         lv_obj_set_scrollbar_mode(s_face, LV_SCROLLBAR_MODE_OFF);
         /* Match the avatar's canvas; the tile's theme background otherwise
          * shows as a different-coloured square around the character.
-         * Xiaobai canvas is white, tile white too. */
+         * Xiaobai Kawaii canvas fills the panel and is dark 0x1a1218;
+         * tile matches for when the reply layout shrinks the canvas. */
 #if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
-        muse_theme_set_style_bg_color(s_face, lv_color_hex(0xffffff), 0);
+        xiaobai_dark_backdrop(s_face);
 #else
         muse_theme_set_style_bg_color(s_face, lv_color_black(), 0);
-#endif
         lv_obj_set_style_bg_opa(s_face, LV_OPA_COVER, 0);
+#endif
 #if CONFIG_MUSE_LATEST_REPLY
         s_settings = lv_tileview_add_tile(s_tv, s_home ? 3 : 2, 0, LV_DIR_LEFT);
 #else
@@ -2951,6 +2998,12 @@ static void build_screen(void)
     s_canvas = lv_image_create(face);
     lv_image_set_src(s_canvas, &s_muse_src);
     lv_obj_align(s_canvas, LV_ALIGN_CENTER, 0, s_big_y);
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    /* Fullscreen face is the background layer: status/state/caption
+     * overlays created below must stay above it (v2.30: a face mark
+     * over the state label read as "Re!dy"). */
+    lv_obj_move_background(s_canvas);
+#endif
     s_muse_y = s_big_y;
     lv_obj_add_flag(s_canvas, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_canvas, on_canvas_clicked, LV_EVENT_CLICKED, NULL);
@@ -2992,6 +3045,13 @@ static void build_screen(void)
      * unless the screen is tall enough to fit it in small type above Muse. */
     /* Sentence case in the UI font; the compact layout keeps its 8 px cell. */
     s_state_lbl = make_label(face, s_small ? &lv_font_unscii_8 : &lv_font_montserrat_20, 0xffffff);
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    /* Readable over the fullscreen animated face (white marks behind
+     * white text): dark backing like the caption band. */
+    lv_obj_set_style_bg_color(s_state_lbl, lv_color_hex(COLOR_XIAOBAI_FACE_BG), 0);
+    lv_obj_set_style_bg_opa(s_state_lbl, LV_OPA_70, 0);
+    lv_obj_set_style_pad_hor(s_state_lbl, 4, 0);
+#endif
     lv_obj_set_style_text_letter_space(s_state_lbl, s_small ? 1 : 0, 0);
     lv_obj_align(s_state_lbl, LV_ALIGN_TOP_MID, 0, muse_board->rim_controls ? 64 : s_small ? 22 : 40 + s_dy);
     lv_obj_set_flag(s_state_lbl, LV_OBJ_FLAG_HIDDEN, s_small && !s_tall && s_h < 200);
@@ -3055,7 +3115,11 @@ static void build_screen(void)
         lv_obj_set_size(s_caption_lbl, SMALL_BAND_W, caption_band_h());
         lv_obj_set_style_pad_ver(s_caption_lbl, 2, 0);
         lv_obj_set_style_text_line_space(s_caption_lbl, 2, 0);
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+        lv_obj_set_style_bg_color(s_caption_lbl, lv_color_hex(COLOR_XIAOBAI_FACE_BG), 0);
+#else
         muse_theme_set_style_bg_color(s_caption_lbl, lv_color_black(), 0);
+#endif
         lv_obj_set_style_bg_opa(s_caption_lbl, LV_OPA_70, 0);
         lv_label_set_long_mode(s_caption_lbl, LV_LABEL_LONG_MODE_DOTS);
         /* Touch screens need the caption above the navigation dots too. */
@@ -5142,7 +5206,11 @@ static void frame_tick_body(void)
 #endif
 #if CONFIG_MUSE_UI_THEME
     if (muse_theme_lvgl_tick()) {
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+        muse_pixel_set_background(COLOR_XIAOBAI_FACE_BG);
+#else
         muse_pixel_set_background(muse_theme_background());
+#endif
         s_cells_valid = false;
         if (s_canvas) lv_obj_invalidate(s_canvas);
     }
@@ -5594,10 +5662,11 @@ esp_err_t muse_ui_start(void)
         s_canvas_px = s_h * 2 / 3;
     }
 #if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
-    /* Xiaobai v2.6 (Mason): eyes+mouth face fills the 320x240 panel.
-     * Canvas takes the full height; build_screen paints the same skin
-     * colour behind it so the side bands are face, not a square on blue.
-     * Status/captions overlay as before. */
+    /* Xiaobai: Kawaii face fills the whole 320x240 panel. Canvas
+     * height is the full panel height and canvas_w() makes it 320
+     * wide, so the upstream 320x240 design renders 1:1 with no side
+     * or top bands. build_screen paints the same dark colour behind
+     * it for the shrunk reply layout. Status/captions overlay. */
     s_canvas_px = s_h;
 #endif
     if (muse_board->avatar_px > 0) {
@@ -5666,7 +5735,11 @@ esp_err_t muse_ui_start(void)
     muse_settings_set_text_size_default(s_small ? MUSE_TEXT_SMALL : MUSE_TEXT_XLARGE);
 #endif
     muse_theme_lvgl_init();
+#if CONFIG_MUSE_BOARD_M5STACK_STACKCHAN
+    muse_pixel_set_background(COLOR_XIAOBAI_FACE_BG);
+#else
     muse_pixel_set_background(muse_theme_background());
+#endif
     build_screen();
     if (s_home && s_status) {   /* the Status page is the home's */
         muse_status_build(s_status);

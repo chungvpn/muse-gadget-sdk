@@ -193,6 +193,16 @@ if(CONFIG_MUSE_ENABLED)
     if(custom_avatar)
         message(STATUS "Custom avatar: components/muse/avatar/muse_pixel.c")
         list(APPEND srcs "avatar/muse_pixel.c")
+        # Xiaobai: upstream Agent-Tong/stackchan-faces engine+renderer
+        # (MIT, verbatim; see avatar/STACKCHAN_FACES_LICENSE.txt), used
+        # by the custom avatar above when present.
+        file(GLOB stackchan_faces CONFIGURE_DEPENDS
+             "${COMPONENT_DIR}/avatar/stackchan_face_engine.c"
+             "${COMPONENT_DIR}/avatar/stackchan_face_render.c")
+        if(stackchan_faces)
+            list(APPEND srcs "avatar/stackchan_face_engine.c"
+                             "avatar/stackchan_face_render.c")
+        endif()
     else()
         list(APPEND srcs "../../avatar/muse_pixel.c")
         if(NOT CONFIG_MUSE_GADGET_BLE_AUDIO)

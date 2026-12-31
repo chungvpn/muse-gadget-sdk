@@ -2622,11 +2622,13 @@ static char *build_register_json(void) {
         cJSON *cam_optional = cJSON_CreateObject();
         cJSON_AddItemToObject(cam_optional, "resolution", string_param("qvga (default), cif or vga."));
         cJSON_AddItemToObject(cam_optional, "quality", int_param("JPEG quality, default 12."));
+        cJSON_AddItemToObject(cam_optional, "preview_ms",
+                              int_param("Live preview ms before shot, 0-30000, default 10000; 0=none."));
         add_command(commands, "camera.capture",
                     "One still JPEG from Xiaobai's camera, saved by photo gateway; returns path+sha256. Only when invoked.",
                     nullptr, cam_optional);
         cJSON_AddNumberToObject(
-            cJSON_GetObjectItem(commands, "camera.capture"), "timeout_ms", 30000);
+            cJSON_GetObjectItem(commands, "camera.capture"), "timeout_ms", 45000);
         add_command(commands, "ir.list",
                     "List learned IR codes (device/action pairs).",
                     nullptr, nullptr);

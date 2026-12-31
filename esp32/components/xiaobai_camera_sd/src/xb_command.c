@@ -119,6 +119,8 @@ char *xb_command_camera_capture(const char *json_in)
         .jpeg_quality = 12,
         .warmup_frames = 4,
         .timeout_ms = 3000,
+        .preview_ms = 10000,  /* Mason 2026-12-31: 10 s live preview
+                                 before the shot; preview_ms:0 disables */
     };
     const cJSON *res = cJSON_GetObjectItem(in, "resolution");
     if (cJSON_IsString(res)) {
@@ -136,6 +138,8 @@ char *xb_command_camera_capture(const char *json_in)
     if (cJSON_IsNumber(w)) p.warmup_frames = w->valueint;
     const cJSON *t = cJSON_GetObjectItem(in, "timeout_ms");
     if (cJSON_IsNumber(t)) p.timeout_ms = t->valueint;
+    const cJSON *pv = cJSON_GetObjectItem(in, "preview_ms");
+    if (cJSON_IsNumber(pv)) p.preview_ms = pv->valueint;
     const cJSON *save = cJSON_GetObjectItem(in, "save_to_sd");
     int save_to_sd = cJSON_IsTrue(save);
 
@@ -200,6 +204,8 @@ char *xb_command_camera_capture(const char *json_in)
     cJSON_AddNumberToObject(o, "upload_ms", (double)upload_ms);
     cJSON_AddNumberToObject(o, "timestamp_ms", (double)r.timestamp_ms);
     cJSON_AddBoolToObject(o, "preview_shown", r.preview_shown);
+    cJSON_AddNumberToObject(o, "preview_frames", r.preview_frames);
+    cJSON_AddNumberToObject(o, "preview_ms", (double)r.preview_ms);
     cJSON_AddStringToObject(o, "path", path_j->valuestring);
     if (cJSON_IsString(sha_j)) cJSON_AddStringToObject(o, "sha256", sha_j->valuestring);
     if (cJSON_IsString(url_j)) cJSON_AddStringToObject(o, "url", url_j->valuestring);

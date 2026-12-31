@@ -111,7 +111,10 @@ uint32_t muse_state_capture_begin(void)
         ++s_capture_seq;   /* 0 names no capture */
     }
     s_capture_token = s_capture_seq;
-    s_capture_cmd_until_us = esp_timer_get_time() + 30LL * 1000000;
+    /* 45 s: 10 s live preview + capture + upload with one 10 s retry
+     * (was 30 s before the preview existed; external review suggested
+     * a 35-45 s command budget). */
+    s_capture_cmd_until_us = esp_timer_get_time() + 45LL * 1000000;
     s_capture_hold_until_us = 0;
     uint32_t token = s_capture_token;
     portEXIT_CRITICAL(&s_lock);

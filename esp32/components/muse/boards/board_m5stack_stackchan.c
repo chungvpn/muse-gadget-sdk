@@ -57,6 +57,7 @@
 #include "muse_state.h"
 #include "stackchan_commands.h"
 #include "stackchan_moves.h"
+#include "bmi270.h"   /* CoreS3 head IMU: shake detection for the face */
 
 #define TAG "stackchan"
 
@@ -1576,11 +1577,95 @@ static void stackchan_motion_task(void *arg)
  * Muse Board Interface Implementation
  * ------------------------------------------------------------------------- */
 
+
+/* Shake detection (Xiaobai face): the CoreS3 head carries a BMI270
+ * (K151 spec: 9-axis BMI270+BMM150; BSP bsp_sensors.c uses
+ * BMI270_I2C_ADDRESS_H 0x69 on this bus). espressif/bmi270 uploads the
+ * Bosch config file in bmi270_create(). Poll accel at 20 Hz; a hit is
+ * |a| off 1 g by >0.30 g or a >0.45 g jump between samples. Shaking
+ * starts after 3 hits within 500 ms and ends after 700 ms quiet, so
+ * servo motion and desk bumps don't trigger it. The avatar glue
+ * (weak symbol; absent in non-Xiaobai builds) loops the upstream
+ * SHAKING face while shaking, then plays one random reaction. */
+extern void muse_pixel_shake(bool shaking) __attribute__((weak));
+
+static void shake_task(void *arg)
+{
+    (void)arg;
+    const bmi270_driver_config_t drv = {
+        .addr = BMI270_I2C_ADDRESS_H,
+        .interface = BMI270_USE_I2C,
+        .i2c_bus = bsp_i2c_get_handle(),
+    };
+    bmi270_handle_t *imu = NULL;
+    esp_err_t err = bmi270_create(&drv, &imu);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "BMI270 unavailable (%s): no shake face", esp_err_to_name(err));
+        vTaskDelete(NULL);
+        return;
+    }
+    const bmi270_config_t cfg = {
+        .acce_odr = BMI270_ACC_ODR_50_HZ,
+        .acce_range = BMI270_ACC_RANGE_4_G,
+        .gyro_odr = BMI270_GYR_ODR_25_HZ,
+        .gyro_range = BMI270_GYR_RANGE_1000_DPS,
+    };
+    err = bmi270_start(imu, &cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "BMI270 start failed (%s): no shake face", esp_err_to_name(err));
+        vTaskDelete(NULL);
+        return;
+    }
+    ESP_LOGI(TAG, "BMI270 shake detection on (0x69, accel 50 Hz)");
+    float prev[3] = {0, 0, 0};
+    bool have_prev = false, shaking = false;
+    int hits = 0;
+    int64_t first_hit_ms = 0, last_hit_ms = 0;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        float a[3];
+        if (bmi270_get_acce_data(imu, &a[0], &a[1], &a[2]) != ESP_OK) continue;
+        float mag = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+        float delta = 0;
+        if (have_prev) {
+            float dx = a[0] - prev[0], dy = a[1] - prev[1], dz = a[2] - prev[2];
+            delta = sqrtf(dx * dx + dy * dy + dz * dz);
+        }
+        memcpy(prev, a, sizeof(prev));
+        have_prev = true;
+        int64_t now_ms = esp_timer_get_time() / 1000;
+        if (fabsf(mag - 1.0f) > 0.30f || delta > 0.45f) {
+            if (now_ms - first_hit_ms > 500) { hits = 0; first_hit_ms = now_ms; }
+            hits++;
+            last_hit_ms = now_ms;
+            if (!shaking && hits >= 3) {
+                shaking = true;
+                ESP_LOGI(TAG, "shake start (|a|=%.2f g)", mag);
+                if (muse_pixel_shake) muse_pixel_shake(true);
+            }
+        } else if (shaking && now_ms - last_hit_ms > 700) {
+            shaking = false;
+            hits = 0;
+            ESP_LOGI(TAG, "shake stop");
+            if (muse_pixel_shake) muse_pixel_shake(false);
+        }
+    }
+}
+
+static void shake_start(void)
+{
+    if (xTaskCreateWithCaps(shake_task, "stk_shake", 4096, NULL, 2, NULL, MUSE_BIG_CAPS) != pdPASS &&
+        xTaskCreate(shake_task, "stk_shake", 4096, NULL, 2, NULL) != pdPASS) {
+        ESP_LOGW(TAG, "Failed to create shake task");
+    }
+}
+
 static void key_hold_sync(void);
 
 static esp_err_t init(void)
 {
     ESP_RETURN_ON_ERROR(bsp_i2c_init(), TAG, "i2c init");
+    shake_start();   /* BMI270 in the head; logs and carries on without one */
 
     /* Initialize AXP2101 PMU first for power sensing and power key */
     esp_err_t err = muse_pmu_init(bsp_i2c_get_handle(), true);

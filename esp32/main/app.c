@@ -5040,11 +5040,28 @@ static uint32_t s_xiaobai_capture_token;
  * (esp32-camera default big-endian; muse_ui_image_draw's contract).
  * Row chunks keep the extra PSRAM at one row; muse_ui copies into its
  * own full-panel buffer. */
-static bool xiaobai_capture_preview(const uint8_t *rgb565, int width, int height) {
+/* 3x5 digit font for the live-preview countdown (rows of 3 bits). */
+static const uint8_t s_digit3x5[10][5] = {
+    {7,5,5,5,7},{2,6,2,2,7},{7,1,7,4,7},{7,1,7,1,7},{5,5,7,1,1},
+    {7,4,7,1,7},{7,4,7,5,7},{7,1,2,2,2},{7,5,7,5,7},{7,5,7,1,7},
+};
+
+/* Draw one camera frame scaled to the panel. countdown_sec >= 0 draws
+ * a small white-on-black seconds digit in the top-right corner (two
+ * digits for 10), over the image but covering only ~28x22 px.
+ * Pixels are RGB565 high byte first both sides. */
+static bool xiaobai_draw_camera_frame(const uint8_t *rgb565, int width,
+                                      int height, int countdown_sec) {
     int pw = 0, ph = 0;
     if (!muse_ui_image_size(&pw, &ph) || pw <= 0 || ph <= 0 || pw > 640) {
         return false;
     }
+    /* countdown box geometry, top-right, 3x scale digits */
+    const int scale = 3, dw = 3 * scale, dh = 5 * scale, gap = 3, pad = 3;
+    int ndig = countdown_sec >= 10 ? 2 : 1;
+    int box_w = ndig * dw + (ndig - 1) * gap + pad * 2;
+    int box_h = dh + pad * 2;
+    int box_x = pw - box_w - 4, box_y = 4;
     uint8_t bytes[1280];   /* one panel row, RGB565 high byte first */
     for (int y = 0; y < ph; y++) {
         int sy = y * height / ph;
@@ -5054,21 +5071,55 @@ static bool xiaobai_capture_preview(const uint8_t *rgb565, int width, int height
             bytes[x * 2] = src[sx * 2];
             bytes[x * 2 + 1] = src[sx * 2 + 1];
         }
+        if (countdown_sec >= 0 && y >= box_y && y < box_y + box_h) {
+            for (int x = box_x; x < box_x + box_w; x++) {
+                bool on = false;
+                int lx = x - box_x - pad, ly = y - box_y - pad;
+                if (lx >= 0 && ly >= 0 && ly < dh) {
+                    int di = lx / (dw + gap);
+                    int dx = (lx % (dw + gap)) / scale;
+                    if (di < ndig && dx < 3) {
+                        int digit = ndig == 2
+                            ? (di == 0 ? countdown_sec / 10 : countdown_sec % 10)
+                            : countdown_sec;
+                        on = (s_digit3x5[digit][ly / scale] >> (2 - dx)) & 1;
+                    }
+                }
+                bytes[x * 2] = on ? 0xff : 0x00;
+                bytes[x * 2 + 1] = on ? 0xff : 0x00;
+            }
+        }
         if (!muse_ui_image_draw(0, y, pw, 1, (const uint16_t *)bytes)) {
-            /* Rows above are already in muse_ui's image buffer and may
-             * be on screen: take the half image down (frees the buffer)
-             * instead of leaving it up with no hide deadline. */
             muse_ui_image_hide();
-            ESP_LOGW(TAG, "capture preview failed at row %d/%d, half image cleared",
+            ESP_LOGW(TAG, "camera frame draw failed at row %d/%d, image cleared",
                      y, ph);
             return false;
         }
     }
     muse_ui_image_done();
+    return true;
+}
+
+/* Live preview frame (before the shot): same draw, countdown digit
+ * from remaining_ms, no hide deadline -- the next frame replaces it,
+ * and the frozen shot preview takes over after capture. */
+static bool xiaobai_live_preview(const uint8_t *rgb565, int width,
+                                 int height, int remaining_ms) {
+    int sec = (remaining_ms + 999) / 1000;   /* ceil: 10..1, never 0 */
+    if (sec < 1) sec = 1;
+    return xiaobai_draw_camera_frame(rgb565, width, height, sec);
+}
+
+static bool xiaobai_capture_preview(const uint8_t *rgb565, int width, int height) {
+    int pw = 0, ph = 0;
+    muse_ui_image_size(&pw, &ph);
+    if (!xiaobai_draw_camera_frame(rgb565, width, height, -1)) {
+        return false;
+    }
     muse_ui_image_hide_after(3000);
     if (s_xiaobai_capture_token) {
         muse_state_capture_hold(s_xiaobai_capture_token, 3000);
-        /* Capture + encode are done: release the 30 s command lock now so a
+        /* Capture + encode are done: release the command lock now so a
          * slow HTTP upload cannot keep the whole robot frozen past preview. */
         muse_state_capture_end(s_xiaobai_capture_token);
     }
@@ -5078,7 +5129,8 @@ static bool xiaobai_capture_preview(const uint8_t *rgb565, int width, int height
 }
 
 static esp_err_t xiaobai_camera_ensure_init(void) {
-    if (xb_camera_is_init()) return ESP_OK;
+    /* No early return: xb_camera_init refreshes hooks when already
+     * init, so new callbacks (live preview) reach a running camera. */
     xb_camera_config_t cfg = { .sccb_i2c_port =
 #ifdef CONFIG_BSP_I2C_NUM
         CONFIG_BSP_I2C_NUM
@@ -5090,6 +5142,7 @@ static esp_err_t xiaobai_camera_ensure_init(void) {
         , .display_lock = muse_board ? muse_board->display_lock : NULL
         , .display_unlock = muse_board ? muse_board->display_unlock : NULL
         , .preview = xiaobai_capture_preview
+        , .live_preview = xiaobai_live_preview
     };
     esp_err_t err = xb_camera_init(&cfg);
     if (err != ESP_OK)
@@ -6423,7 +6476,7 @@ const char *app_console_pair_confirm(void) {
 }
 #endif
 
-#if !CONFIG_MUSE_ENABLED && CONFIG_MUSE_GADGET_BLE_AUDIO
+#if !CONFIG_MUSE_ENABLED && (CONFIG_MUSE_GADGET_BLE_AUDIO)
 // A Muse Gadget's setup prompt takes the button's press at its down edge
 // (button_set_confirm): one press confirms a first setup or a re-setup,
 // however long it's held; it's then no tap, double tap or setup reset.
