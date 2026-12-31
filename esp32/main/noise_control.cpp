@@ -2089,6 +2089,8 @@ static cJSON *int_param(const char *description) {
 }
 #endif
 
+
+
 #if CONFIG_HOMEHUB_NET_FORWARD && CONFIG_HOMEHUB_TUNNEL && !CONFIG_MUSE_GADGET_BLE_STANDALONE
 static cJSON *integer_param(void) {
     cJSON *param = cJSON_CreateObject();
@@ -2680,11 +2682,31 @@ static char *build_register_json(void) {
                         "Send generated Panasonic AC frame. Learned power_on/off is exact path.",
                         nullptr, pana_optional);
         }
+        {
+            cJSON *sf_required = cJSON_CreateObject();
+            cJSON_AddItemToObject(sf_required, "path", string_param("/sdcard/ir/ACs/Panasonic/x.ir"));
+            cJSON_AddItemToObject(sf_required, "name", string_param("Entry name in file, e.g. Off."));
+            cJSON *sf_optional = cJSON_CreateObject();
+            cJSON_AddItemToObject(sf_optional, "repeat", int_param("1-3, default 1."));
+            add_command(commands, "ir.send_file",
+                        "Send named entry from Flipper .ir code library file on SD (/sdcard/ir/...).",
+                        sf_required, sf_optional);
+            cJSON *ld_optional = cJSON_CreateObject();
+            cJSON_AddItemToObject(ld_optional, "path", string_param("Default /sdcard/ir."));
+            add_command(commands, "ir.list_dir",
+                        "List SD IR code library directory entries.",
+                        nullptr, ld_optional);
+            add_command(commands, "ir.selftest",
+                        "Transmit known NEC frame and decode it with own receiver; proves TX path.",
+                        nullptr, nullptr);
+        }
         add_command(commands, "ir.delete",
                     "Delete one learned IR code (device/action). Confirm with the user first.",
                     ir_required(), nullptr);
     }
 #endif
+
+
 
 #if CONFIG_HOMEHUB_BLE_COMMANDS
     ble_commands_register(commands);

@@ -246,7 +246,7 @@ esp_err_t xb_sd35_write_file(const char *path, const uint8_t *data, size_t len)
                 ok = total == len && got == want;
             } else ok = false;
         }
-        if (ok && rename(tmp, path) == 0) err = ESP_OK;
+        if (ok) { remove(path); if (rename(tmp, path) == 0) err = ESP_OK; }
         else remove(tmp);
     }
     sd_release();

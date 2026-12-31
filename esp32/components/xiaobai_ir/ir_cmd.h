@@ -132,6 +132,14 @@ int ir_list_json(char *buf, size_t buf_len);
 bool ir_router_check(const char *device, const char *action,
                      char *candidates_json, size_t candidates_len);
 
+/* v2.25 SD library: send named entry from Flipper .ir file under
+ * /sdcard/ir/ (raw + NEC/NECext/Samsung32/SIRC/RC5/RC6 parsed). */
+ir_result_t ir_send_file(const char *path, const char *name, int repeat);
+/* List SD library dir as JSON names. -1 bad path/buf, -2 SD error. */
+int ir_lib_list_json(const char *path, char *buf, size_t buf_len);
+/* Transmit known NEC frame, own receiver decodes it back. */
+ir_result_t ir_selftest(void);
+
 void ir_code_free(ir_code_t *code);
 
 #ifdef __cplusplus

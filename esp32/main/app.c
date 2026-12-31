@@ -4372,6 +4372,7 @@ static void watcher_camera_capture_task(void *arg) {
 }
 #endif
 
+
 // ---- WebSocket command callbacks -------------------------------------------
 
 typedef enum {
@@ -4411,6 +4412,8 @@ static cJSON *command_error(const char *code, const char *message) {
     if (!cJSON_AddItemToObject(result, "error", error)) cJSON_Delete(error);
     return result;
 }
+
+
 
 static char *json_strdup_string(cJSON *params, const char *key) {
     cJSON *item = params ? cJSON_GetObjectItem(params, key) : NULL;
@@ -5127,6 +5130,30 @@ static void xiaobai_sd_ensure(void)
         ESP_LOGI(TAG, "xiaobai SD lazy mount: %s", esp_err_to_name(err));
     }
 }
+
+/* v2.26: red blink while ir.learn waits, so Mason can see when to press. */
+static volatile bool s_ir_learn_blink;
+static void ir_learn_blink_task(void *arg)
+{
+    (void)arg;
+    const char *why = NULL;
+    while (s_ir_learn_blink) {
+        stackchan_lights(255, 0, 0, 150, &why);
+        vTaskDelay(pdMS_TO_TICKS(150));
+        if (!s_ir_learn_blink) break;
+        stackchan_lights(0, 0, 0, 150, &why);
+        vTaskDelay(pdMS_TO_TICKS(150));
+    }
+    stackchan_lights(0, 0, 0, 1, &why);
+    vTaskDelete(NULL);
+}
+
+static void ir_tx_flash(void)
+{
+    const char *why = NULL;
+    stackchan_lights(255, 0, 0, 1000, &why);
+}
+
 static cJSON *xiaobai_command(const char *command, cJSON *params) {
     if (strcmp(command, "camera.capture") == 0) {
         /* v2.15 focus gate first, before init: head held, face frozen,
@@ -5204,8 +5231,43 @@ static cJSON *xiaobai_command(const char *command, cJSON *params) {
             cJSON_AddBoolToObject(payload, "sd_mounted", xb_sd35_is_mounted());
             return result;
         }
+        if (strcmp(command, "ir.list_dir") == 0) {
+            cJSON *pp = params ? cJSON_GetObjectItem(params, "path") : NULL;
+            const char *path = cJSON_IsString(pp) ? pp->valuestring : "/sdcard/ir";
+            char *buf = malloc(16384);
+            if (!buf) { cJSON_Delete(result); return command_error("out_of_memory", "ir list_dir"); }
+            int w = ir_lib_list_json(path, buf, 16384);
+            if (w < 0) {
+                free(buf);
+                cJSON_AddBoolToObject(payload, "sent_ok", false);
+                cJSON_AddStringToObject(payload, "error",
+                    w == -2 ? "sd_not_mounted" : "router_rejected");
+                cJSON_AddStringToObject(payload, "message",
+                    w == -2 ? "SD library dir unreadable" : "path must be under /sdcard/ir");
+                cJSON_AddBoolToObject(payload, "sd_mounted", xb_sd35_is_mounted());
+                return result;
+            }
+            cJSON *list = cJSON_Parse(buf);
+            free(buf);
+            cJSON_AddItemToObject(payload, "entries", list ? list : cJSON_CreateArray());
+            cJSON_AddBoolToObject(payload, "sd_mounted", xb_sd35_is_mounted());
+            return result;
+        }
         ir_result_t r;
-        if (strcmp(command, "ir.panasonic") == 0) {
+        if (strcmp(command, "ir.selftest") == 0) {
+            r = ir_selftest();
+        } else if (strcmp(command, "ir.send_file") == 0) {
+            cJSON *pp = params ? cJSON_GetObjectItem(params, "path") : NULL;
+            cJSON *nm = params ? cJSON_GetObjectItem(params, "name") : NULL;
+            cJSON *rp2 = params ? cJSON_GetObjectItem(params, "repeat") : NULL;
+            if (!cJSON_IsString(pp) || !cJSON_IsString(nm)) {
+                cJSON_Delete(result);
+                return command_error("missing_param", "path and name are required");
+            }
+            ir_tx_flash();
+            r = ir_send_file(pp->valuestring, nm->valuestring,
+                             cJSON_IsNumber(rp2) ? rp2->valueint : 1);
+        } else if (strcmp(command, "ir.panasonic") == 0) {
             cJSON *pw = params ? cJSON_GetObjectItem(params, "power") : NULL;
             cJSON *tp = params ? cJSON_GetObjectItem(params, "temp") : NULL;
             cJSON *md = params ? cJSON_GetObjectItem(params, "mode") : NULL;
@@ -5229,6 +5291,7 @@ static cJSON *xiaobai_command(const char *command, cJSON *params) {
                 else fan = -1;
             } else if (cJSON_IsNumber(fn)) fan = fn->valueint;
             cJSON *rp = params ? cJSON_GetObjectItem(params, "repeat") : NULL;
+            ir_tx_flash();
             r = ir_panasonic_send(cJSON_IsTrue(pw),
                                   cJSON_IsNumber(tp) ? tp->valueint : 26,
                                   mode, fan,
@@ -5250,6 +5313,7 @@ static cJSON *xiaobai_command(const char *command, cJSON *params) {
                 return result;
             }
             cJSON *rep = cJSON_GetObjectItem(params, "repeat");
+            ir_tx_flash();
             r = ir_send(d, a, cJSON_IsNumber(rep) ? rep->valueint : 1);
         } else if (strcmp(command, "ir.learn") == 0) {
             cJSON *to = cJSON_GetObjectItem(params, "timeout_s");
@@ -5271,8 +5335,11 @@ static cJSON *xiaobai_command(const char *command, cJSON *params) {
                 }
                 presses = pr->valueint;
             }
+            s_ir_learn_blink = true;
+            xTaskCreate(ir_learn_blink_task, "ir_blink", 3072, NULL, 5, NULL);
             r = ir_learn(d, a, cJSON_IsNumber(to) ? to->valueint : 10,
                          cJSON_IsTrue(ow), presses);
+            s_ir_learn_blink = false;
         } else if (strcmp(command, "ir.import") == 0) {
             /* Brand pairing: externally found code in, stored NVS+SD.
              * state_hex = 54 hex chars (Panasonic 27B) or durations =
@@ -5328,7 +5395,8 @@ static cJSON *xiaobai_command(const char *command, cJSON *params) {
         cJSON_AddNumberToObject(payload, "duration_ms", r.duration_ms);
         cJSON_AddBoolToObject(payload, "stored", r.stored);
         if (strcmp(command, "ir.learn") == 0 || strcmp(command, "ir.import") == 0 ||
-            strcmp(command, "ir.panasonic") == 0 || strcmp(command, "ir.send") == 0) {
+            strcmp(command, "ir.panasonic") == 0 || strcmp(command, "ir.send") == 0 ||
+            strcmp(command, "ir.send_file") == 0 || strcmp(command, "ir.selftest") == 0) {
             cJSON_AddNumberToObject(payload, "presses", r.learn_presses);
             cJSON_AddNumberToObject(payload, "symbols", r.symbols);
             cJSON_AddBoolToObject(payload, "sd_stored", r.sd_stored);

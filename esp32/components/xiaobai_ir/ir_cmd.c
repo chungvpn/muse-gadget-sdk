@@ -19,6 +19,7 @@
 #include "driver/rmt_rx.h"
 #include "driver/rmt_encoder.h"
 #include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -582,6 +583,7 @@ esp_err_t ir_cmd_init(void)
     err = rmt_new_bytes_encoder(&bytes_cfg, &s_bytes_encoder);
     if (err != ESP_OK) { ESP_LOGE(TAG, "ir init step 5 bytes encoder: %s (0x%x)", esp_err_to_name(err), err); goto fail; }
 
+    gpio_set_drive_capability(IR_TX_GPIO, GPIO_DRIVE_CAP_3);
     ESP_LOGI(TAG, "ir init step 6/6: enable tx + load index");
     err = rmt_enable(s_tx_chan);
     if (err != ESP_OK) { ESP_LOGE(TAG, "ir init step 6 enable tx: %s (0x%x)", esp_err_to_name(err), err); goto fail; }
@@ -605,7 +607,7 @@ static esp_err_t apply_carrier(uint16_t carrier_hz)
 {
     rmt_carrier_config_t carrier = {
         .frequency_hz = carrier_hz ? carrier_hz : IR_DEFAULT_CARRIER,
-        .duty_cycle = 0.33,
+        .duty_cycle = 0.70,
     };
     return rmt_apply_carrier(s_tx_chan, &carrier);
 }
@@ -657,9 +659,10 @@ ir_result_t ir_send(const char *device, const char *action, int repeat)
     }
 
     ir_code_t code = {0};
-    /* SD first (survives NVS loss), NVS fallback. */
-    esp_err_t err = sd_blob_load(device, action, &code);
-    if (err != ESP_OK) err = blob_load(s_index[idx].id, &code);
+    /* NVS first (newest learn wins), SD fallback (survives NVS loss).
+     * v2.27: SD-first sent the stale pre-raw code after re-learn. */
+    esp_err_t err = blob_load(s_index[idx].id, &code);
+    if (err != ESP_OK) err = sd_blob_load(device, action, &code);
     if (err != ESP_OK) {
         xSemaphoreGive(s_lock);
         return result_err("storage_error", "failed to load code from SD/NVS");
@@ -1007,8 +1010,17 @@ ir_result_t ir_learn(const char *device, const char *action,
     code.carrier_hz = IR_DEFAULT_CARRIER;
     code.repeat_gap_ms = 110;
     if (pana_decode(d1, n1, code.pana_state)) {
-        code.protocol = IR_PROTO_PANASONIC_AC;
+        /* v2.26: store raw durations for exact replay; re-encoding
+         * the decoded state beeped Mason's AC but did not turn it on. */
+        code.protocol = IR_PROTO_RAW;
         code.carrier_hz = PANA_CARRIER_HZ;
+        code.raw_count = n1;
+        code.raw_durations = malloc(n1 * 2);
+        if (!code.raw_durations) {
+            res = result_err("no_mem", "out of memory");
+            goto out;
+        }
+        memcpy(code.raw_durations, d1, n1 * 2);
     } else if (nec_decode(d1, n1, &code.nec_address, &code.nec_command)) {
         code.protocol = IR_PROTO_NEC;
     } else {
@@ -1205,4 +1217,373 @@ int ir_list_json(char *buf, size_t buf_len)
     if (off + 2 > (int)buf_len) return -1;
     off += snprintf(buf + off, buf_len - off, "]");
     return off;
+}
+
+/* ------------------------------------------------------------------ */
+/* v2.25: SD code library (.ir files) + TX self-test                   */
+/* Library layout on SD: /sdcard/ir/<Category>/<Brand>/<file>.ir      */
+/* Flipper-IRDB format, parsed on demand, nothing baked into flash.   */
+/* ------------------------------------------------------------------ */
+#define IR_LIB_MAX_FILE   (256 * 1024)
+#define IR_LIB_MAX_RAW    2048
+
+static bool lib_path_ok(const char *path)
+{
+    if (!path || strncmp(path, "/sdcard/ir/", 11) != 0) return false;
+    if (strstr(path, "..")) return false;
+    size_t n = strlen(path);
+    if (n < 15 || n > 180) return false;
+    for (const char *p = path; *p; p++) {
+        char c = *p;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '/' || c == '_' ||
+              c == '-' || c == '.' || c == '+'))
+            return false;
+    }
+    return true;
+}
+
+/* Encode parsed-protocol entry into durations. Returns count or 0. */
+static uint16_t lib_encode_parsed(const char *proto, const uint8_t addr[4],
+                                  const uint8_t cmd[4], uint16_t *d,
+                                  uint16_t cap)
+{
+    uint16_t n = 0;
+    if (strcmp(proto, "NEC") == 0 || strcmp(proto, "NECext") == 0 ||
+        strcmp(proto, "Samsung32") == 0) {
+        uint8_t b[4];
+        if (strcmp(proto, "NEC") == 0) {
+            b[0] = addr[0]; b[1] = ~addr[0]; b[2] = cmd[0]; b[3] = ~cmd[0];
+        } else if (strcmp(proto, "Samsung32") == 0) {
+            b[0] = addr[0]; b[1] = addr[0]; b[2] = cmd[0]; b[3] = ~cmd[0];
+        } else {
+            b[0] = addr[0]; b[1] = addr[1]; b[2] = cmd[0]; b[3] = cmd[1];
+        }
+        bool samsung = strcmp(proto, "Samsung32") == 0;
+        if (cap < 67) return 0;
+        d[n++] = samsung ? 4500 : 9000;
+        d[n++] = 4500;
+        for (int i = 0; i < 32; i++) {
+            int bit = (b[i / 8] >> (i % 8)) & 1;
+            d[n++] = 562;
+            d[n++] = bit ? 1687 : 562;
+        }
+        d[n++] = 562;
+        return n;
+    }
+    if (strcmp(proto, "SIRC") == 0 || strcmp(proto, "SIRC15") == 0 ||
+        strcmp(proto, "SIRC20") == 0) {
+        int addr_bits = strcmp(proto, "SIRC") == 0 ? 5 :
+                        strcmp(proto, "SIRC15") == 0 ? 8 : 13;
+        uint32_t bits = (uint32_t)(cmd[0] & 0x7F) |
+                        ((uint32_t)(addr[0] | (addr[1] << 8)) << 7);
+        int total = 7 + addr_bits;
+        if (cap < (uint16_t)(2 + total * 2)) return 0;
+        d[n++] = 2400; d[n++] = 600;
+        for (int i = 0; i < total; i++) {
+            d[n++] = ((bits >> i) & 1) ? 1200 : 600;
+            d[n++] = 600;
+        }
+        return n;
+    }
+    if (strcmp(proto, "RC5") == 0 || strcmp(proto, "RC6") == 0) {
+        /* Manchester: build level runs then merge. RC5: 889us half-bits,
+         * start 1,1 toggle 0, addr 5 MSB, cmd 6 MSB, 36kHz.
+         * RC6 mode 0: leader 2666/889, start 1, mode 000, trailer
+         * toggle double-width, addr 8, cmd 8, 36kHz, half-bit 444us. */
+        bool rc6 = strcmp(proto, "RC6") == 0;
+        uint16_t half = rc6 ? 444 : 889;
+        uint8_t levels[64];
+        int ln = 0;
+        if (rc6) {
+            /* leader handled as durations directly below via marker */
+            levels[ln++] = 2; /* special: leader */
+        }
+        /* bit 1 = mark-then-space (RC5), space-then-mark (RC6) */
+        #define PUSH_BIT(bit) do { \
+            int first = rc6 ? !(bit) : (bit); \
+            levels[ln++] = first; levels[ln++] = !first; } while (0)
+        if (!rc6) { PUSH_BIT(1); PUSH_BIT(1); PUSH_BIT(0); }
+        else { PUSH_BIT(1); PUSH_BIT(0); PUSH_BIT(0); PUSH_BIT(0);
+               /* trailer: double-width toggle 0 */
+               levels[ln++] = 1; levels[ln++] = 1;
+               levels[ln++] = 0; levels[ln++] = 0; }
+        int addr_bits = rc6 ? 8 : 5;
+        int cmd_bits = rc6 ? 8 : 6;
+        for (int i = addr_bits - 1; i >= 0; i--)
+            PUSH_BIT((addr[0] >> i) & 1);
+        for (int i = cmd_bits - 1; i >= 0; i--)
+            PUSH_BIT((cmd[0] >> i) & 1);
+        #undef PUSH_BIT
+        int prev_level = -1;
+        for (int i = 0; i < ln; i++) {
+            if (levels[i] == 2) {
+                if (n + 2 > cap) return 0;
+                d[n++] = 2666; d[n++] = 889;
+                prev_level = 0;
+                continue;
+            }
+            if (levels[i] == prev_level) {
+                d[n - 1] += half;
+            } else {
+                if (n + 1 > cap) return 0;
+                d[n++] = half;
+                prev_level = levels[i];
+            }
+        }
+        /* RC5 frame must start with a mark; leader-less merge above
+         * starts at first half-bit which is a mark for RC5 start=1. */
+        return n;
+    }
+    return 0; /* Kaseikyo/RCA/Pioneer etc: unsupported, caller reports */
+}
+
+static bool lib_parse_hex4(const char *s, uint8_t out[4])
+{
+    for (int i = 0; i < 4; i++) {
+        while (*s == ' ') s++;
+        char *end = NULL;
+        long v = strtol(s, &end, 16);
+        if (end == s || v < 0 || v > 255) return false;
+        out[i] = (uint8_t)v;
+        s = end;
+    }
+    return true;
+}
+
+/* Send one named entry from a Flipper .ir file on SD. */
+ir_result_t ir_send_file(const char *path, const char *name, int repeat)
+{
+    if (!s_inited) return result_err("not_inited", "IR module not initialised");
+    if (!lib_path_ok(path))
+        return result_err("router_rejected", "path must be under /sdcard/ir/");
+    if (!name || !*name || strlen(name) > 48)
+        return result_err("router_rejected", "name required");
+    if (repeat < 1 || repeat > 3)
+        return result_err("router_rejected", "repeat must be 1..3");
+    if (!sd_ready() || !s_sd.read_file)
+        return result_err("sd_not_mounted", "SD card not mounted");
+
+    char *buf = heap_caps_malloc(IR_LIB_MAX_FILE, MALLOC_CAP_SPIRAM);
+    if (!buf) buf = malloc(IR_LIB_MAX_FILE);
+    if (!buf) return result_err("out_of_memory", "library buffer");
+    size_t len = 0;
+    esp_err_t err = s_sd.read_file(path, (uint8_t *)buf,
+                                   IR_LIB_MAX_FILE - 1, &len);
+    if (err != ESP_OK || len == 0) {
+        free(buf);
+        return result_err("code_not_found", "cannot read .ir file on SD");
+    }
+    buf[len] = '\0';
+
+    /* Walk entries: name:/type:/frequency:/data: or protocol:/address:/command: */
+    uint16_t *dur = heap_caps_malloc(IR_LIB_MAX_RAW * sizeof(uint16_t),
+                                     MALLOC_CAP_SPIRAM);
+    if (!dur) dur = malloc(IR_LIB_MAX_RAW * sizeof(uint16_t));
+    if (!dur) { free(buf); return result_err("out_of_memory", "durations"); }
+    uint16_t dur_n = 0;
+    uint32_t carrier = IR_DEFAULT_CARRIER;
+    bool found = false, unsupported = false;
+    char cur_name[64] = "", cur_type[16] = "", cur_proto[24] = "";
+    uint8_t addr[4] = {0}, cmd[4] = {0};
+    bool have_addr = false, have_cmd = false;
+
+    char *save = NULL;
+    for (char *line = strtok_r(buf, "\r\n", &save); line && !found;
+         line = strtok_r(NULL, "\r\n", &save)) {
+        if (strncmp(line, "name:", 5) == 0) {
+            /* previous entry complete? checked at its data/command line */
+            snprintf(cur_name, sizeof(cur_name), "%s", line + 5);
+            char *p = cur_name;
+            while (*p == ' ') p++;
+            memmove(cur_name, p, strlen(p) + 1);
+            cur_type[0] = cur_proto[0] = '\0';
+            have_addr = have_cmd = false;
+            carrier = IR_DEFAULT_CARRIER;
+        } else if (strncmp(line, "type:", 5) == 0) {
+            sscanf(line + 5, " %15s", cur_type);
+        } else if (strncmp(line, "frequency:", 10) == 0) {
+            carrier = (uint32_t)strtol(line + 10, NULL, 10);
+            if (carrier < 20000 || carrier > 60000)
+                carrier = IR_DEFAULT_CARRIER;
+        } else if (strncmp(line, "protocol:", 9) == 0) {
+            sscanf(line + 9, " %23s", cur_proto);
+            if (strcmp(cur_proto, "RC5") == 0 ||
+                strcmp(cur_proto, "RC6") == 0)
+                carrier = 36000;
+        } else if (strncmp(line, "address:", 8) == 0) {
+            have_addr = lib_parse_hex4(line + 8, addr);
+        } else if (strncmp(line, "command:", 8) == 0) {
+            have_cmd = lib_parse_hex4(line + 8, cmd);
+            if (strcmp(cur_name, name) == 0 &&
+                strcmp(cur_type, "parsed") == 0 && have_addr && have_cmd) {
+                dur_n = lib_encode_parsed(cur_proto, addr, cmd, dur,
+                                          IR_LIB_MAX_RAW);
+                if (dur_n) found = true; else unsupported = true;
+            }
+        } else if (strncmp(line, "data:", 5) == 0) {
+            if (strcmp(cur_name, name) == 0 &&
+                strcmp(cur_type, "raw") == 0) {
+                const char *q = line + 5;
+                dur_n = 0;
+                while (*q && dur_n < IR_LIB_MAX_RAW) {
+                    char *end = NULL;
+                    long v = strtol(q, &end, 10);
+                    if (end == q) break;
+                    if (v < 50) v = 50;
+                    if (v > 60000) v = 60000;
+                    dur[dur_n++] = (uint16_t)v;
+                    q = end;
+                }
+                if (dur_n >= 4) found = true;
+            }
+        }
+    }
+    free(buf);
+    if (!found) {
+        free(dur);
+        return result_err(unsupported ? "unsupported_protocol" : "code_not_found",
+                          unsupported ? "protocol not supported yet"
+                                      : "entry name not in .ir file");
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int64_t now = esp_timer_get_time();
+    if (now - s_last_send_us < IR_MIN_SEND_GAP_MS * 1000) {
+        xSemaphoreGive(s_lock);
+        free(dur);
+        return result_err("tx_busy", "send rate limit: wait 1s between sends");
+    }
+    size_t pairs = (dur_n + 1) / 2;
+    rmt_symbol_word_t *syms = heap_caps_calloc(pairs, sizeof(*syms),
+                                               MALLOC_CAP_SPIRAM);
+    if (!syms) syms = calloc(pairs, sizeof(*syms));
+    if (!syms) {
+        xSemaphoreGive(s_lock);
+        free(dur);
+        return result_err("out_of_memory", "symbols");
+    }
+    for (size_t i = 0; i < pairs; i++) {
+        syms[i].duration0 = dur[i * 2];
+        syms[i].level0 = 1;
+        syms[i].duration1 = (i * 2 + 1 < dur_n) ? dur[i * 2 + 1] : 0;
+        syms[i].level1 = 0;
+    }
+    apply_carrier((uint16_t)carrier);
+    int64_t t0 = esp_timer_get_time();
+    int sent = 0;
+    err = ESP_OK;
+    for (int r = 0; r < repeat && err == ESP_OK; r++) {
+        err = transmit_symbols(syms, pairs);
+        if (err == ESP_OK) {
+            sent++;
+            if (r + 1 < repeat) vTaskDelay(pdMS_TO_TICKS(110));
+        }
+    }
+    s_last_send_us = esp_timer_get_time();
+    free(syms);
+    free(dur);
+    xSemaphoreGive(s_lock);
+    ir_result_t res = (err == ESP_OK) ? result_ok()
+                                      : result_err("tx_failed", "RMT transmit failed");
+    res.protocol = IR_PROTO_RAW;
+    res.protocol_valid = err == ESP_OK;
+    res.carrier_hz = (uint16_t)carrier;
+    res.symbols = dur_n;
+    res.sent_frames = sent;
+    res.duration_ms = (int)((esp_timer_get_time() - t0) / 1000);
+    return res;
+}
+
+/* List one SD library directory as JSON array of names. */
+typedef struct { char *buf; size_t cap; int off; int count; } lib_list_ctx_t;
+static bool lib_list_cb(const char *name, void *vctx)
+{
+    lib_list_ctx_t *c = vctx;
+    /* names come from our own library pack; still skip quote/backslash */
+    if (strchr(name, '"') || strchr(name, '\\')) return true;
+    int w = snprintf(c->buf + c->off, c->cap - c->off, "%s\"%s\"",
+                     c->count ? "," : "", name);
+    if (w < 0 || c->off + w >= (int)c->cap - 2) return false;
+    c->off += w;
+    c->count++;
+    return true;
+}
+int ir_lib_list_json(const char *path, char *buf, size_t buf_len)
+{
+    if (!lib_path_ok(path) && strcmp(path, "/sdcard/ir") != 0 &&
+        strcmp(path, "/sdcard/ir/") != 0)
+        return -1;
+    if (!sd_ready() || !s_sd.list_dir) return -2;
+    lib_list_ctx_t c = {.buf = buf, .cap = buf_len, .off = 0, .count = 0};
+    c.off = snprintf(buf, buf_len, "[");
+    esp_err_t err = s_sd.list_dir(path, lib_list_cb, &c);
+    if (err != ESP_OK) return -2;
+    if (c.off + 2 > (int)buf_len) return -1;
+    c.off += snprintf(buf + c.off, buf_len - c.off, "]");
+    return c.off;
+}
+
+/* TX self-test: transmit a known NEC frame while own receiver listens,
+ * decode what came back. Proves TX LED + carrier + waveform without
+ * needing the appliance. Receiver must see the LED (same board). */
+ir_result_t ir_selftest(void)
+{
+    if (!s_inited) return result_err("not_inited", "IR module not initialised");
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    EXT_RAM_BSS_ATTR static rmt_symbol_word_t rx_buf[IR_RX_SYMBOLS];
+    rmt_receive_config_t rx_cfg = {
+        .signal_range_min_ns = 1250,
+        .signal_range_max_ns = 20000000,
+    };
+    while (xSemaphoreTake(s_rx_done, 0) == pdTRUE) { }
+    rmt_disable(s_rx_chan);
+    while (xSemaphoreTake(s_rx_done, 0) == pdTRUE) { }
+    esp_err_t err = rmt_enable(s_rx_chan);
+    if (err != ESP_OK) {
+        xSemaphoreGive(s_lock);
+        return result_err("rx_failed", "cannot enable receiver");
+    }
+    err = rmt_receive(s_rx_chan, rx_buf, sizeof(rx_buf), &rx_cfg);
+    if (err != ESP_OK) {
+        rmt_disable(s_rx_chan);
+        xSemaphoreGive(s_lock);
+        return result_err("rx_failed", "cannot start receive");
+    }
+    apply_carrier(IR_DEFAULT_CARRIER);
+    rmt_symbol_word_t syms[34];
+    size_t n = nec_encode_symbols(0x00FF, 0xA55A, syms);
+    err = transmit_symbols(syms, n);
+    bool got = xSemaphoreTake(s_rx_done, pdMS_TO_TICKS(2000)) == pdTRUE;
+    rmt_disable(s_rx_chan);
+    while (xSemaphoreTake(s_rx_done, 0) == pdTRUE) { }
+    xSemaphoreGive(s_lock);
+    if (err != ESP_OK)
+        return result_err("tx_failed", "RMT transmit failed");
+    if (!got)
+        return result_err("selftest_no_rx",
+                          "transmitted but own receiver heard nothing");
+    uint16_t dur[160];
+    uint16_t dn = 0;
+    for (size_t i = 0; i < s_rx_frame.count && dn + 1 < 160; i++) {
+        dur[dn++] = s_rx_frame.symbols[i].duration0;
+        if (s_rx_frame.symbols[i].duration1)
+            dur[dn++] = s_rx_frame.symbols[i].duration1;
+    }
+    while (dn > 0 && dur[dn - 1] > 12000) dn--;
+    uint16_t addr = 0, cmdv = 0;
+    bool ok = nec_decode(dur, dn, &addr, &cmdv) &&
+              addr == 0x00FF && cmdv == 0xA55A;
+    ir_result_t res = ok ? result_ok()
+        : result_err("selftest_mismatch",
+                     "receiver heard a frame but it does not match sent NEC");
+    res.protocol = IR_PROTO_NEC;
+    res.protocol_valid = true;
+    res.carrier_hz = IR_DEFAULT_CARRIER;
+    res.symbols = dn;
+    res.sent_frames = 1;
+    res.seen_max_durations = dn;
+    snprintf(res.message, sizeof(res.message),
+             "rx %u durations addr=%04X cmd=%04X", dn, addr, cmdv);
+    return res;
 }

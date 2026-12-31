@@ -17,19 +17,27 @@ limitations under the License.
 # M5Stack Stack-chan — Muse Gadget Firmware (Xiaobai)
 
 Firmware for the **M5Stack Stack-chan (K151, ESP32-S3)** that turns it into a
-Muse gadget: tap-to-talk continuous conversation in Traditional Chinese
-(Taiwan Mandarin), animated face with lip-sync, two-axis head movement,
-camera capture with focus gate, IR remote (Panasonic AC protocol + learning,
-codes stored on SD card), and sound.play with captions so voice and text
-arrive together. Fork of Meta's muse-gadget-sdk; Xiaobai changes live on the
-`m5stack-stackchan` branch. Build with ESP-IDF v6.0.3 using
-`esp32/devices/sdkconfig.muse-xiaobai` (no external server needed;
-conversation and TTS go through Muse).
+Muse gadget: light-tap-to-talk (no long press, no wake word) continuous
+multi-turn conversation in Traditional Chinese (Taiwan Mandarin), idle 30 s
+to standby, animated face with lip-sync, two-axis head movement, camera
+capture with focus gate, IR remote (Panasonic AC protocol + learning, SD-card
+code library in [`ir-library/`](ir-library/) — ⚠️ IR range is limited to
+about 1.2 m; fun to play with, not practical as a real remote), and
+sound.play with captions so voice and text arrive together. Architecture and
+interaction flow: [`docs/xiaobai-architecture.md`](docs/xiaobai-architecture.md).
+Fork of Meta's muse-gadget-sdk; Xiaobai changes live on the
+`m5stack-stackchan` branch. Latest source: v2.27 (SD `.ir` library
+`ir.send_file`/`ir.list_dir`/`ir.selftest`, 70% IR duty cycle, raw-waveform
+replay, red learn/send LED, SD rename-overwrite and NVS-first fixes). Build
+with ESP-IDF v6.0.3 using `esp32/devices/sdkconfig.muse-xiaobai` (no external
+server needed for conversation/TTS, which go through Muse; photo capture is
+the one exception — it uploads to your own external photo-gateway server,
+see below).
 
 
 ## 繁體中文
 
-**M5Stack Stack-chan（小白）Muse 韌體** — 把 M5Stack Stack-chan K151（ESP32-S3）變成 Muse 裝置：點螢幕喚醒、台灣華語連續對話（繁體中文）、動畫表情與嘴型同步、頭部兩軸移動、鏡頭拍照（拍照時畫面凍結預覽）、紅外線遙控（Panasonic 冷氣協定＋學習，碼存 SD 卡）、聲音與字幕同步播放（結束旗標，講完馬上進下一輪）。本專案 fork 自 Meta 的 muse-gadget-sdk，小白改動在 `m5stack-stackchan` 分支。使用 ESP-IDF v6.0.3 建置，設定檔 `esp32/devices/sdkconfig.muse-xiaobai`；對話、語音辨識與回覆 TTS 全部經 Muse 連線完成，不需要外部伺服器。唯一例外是拍照：圖片無法經 Muse 連線直接回傳，`camera.capture` 會把 JPEG 上傳到你自己的 photo gateway（在私人設定填 `CONFIG_MUSE_XIAOBAI_PHOTO_URL` 與 token，gateway 回傳存檔路徑）；不填網址則拍照上傳會失敗，其他功能不受影響。裝置提示音（「等我一下」）同理可選填 `CONFIG_MUSE_TTS_URL`，不填就沒有提示音。
+**M5Stack Stack-chan（小白）Muse 韌體** — 把 M5Stack Stack-chan K151（ESP32-S3）變成 Muse 裝置：輕點螢幕開始說話（不用長按、無喚醒詞）、台灣華語連續多回合對話（繁體中文）、閒置 30 秒進待機、動畫表情與嘴型同步、頭部兩軸移動、鏡頭拍照（拍照時畫面凍結預覽）、紅外線遙控（Panasonic 冷氣協定＋學習，SD 卡碼庫見 [`ir-library/`](ir-library/)；⚠️ 紅外線距離限制約 1.2 米內，玩玩可以，不實用，不能當正式遙控器）、聲音與字幕同步播放（結束旗標，講完馬上進下一輪）。架構與互動方式見 [`docs/xiaobai-architecture.md`](docs/xiaobai-architecture.md)。本專案 fork 自 Meta 的 muse-gadget-sdk，小白改動在 `m5stack-stackchan` 分支。最新原始碼 v2.27（SD `.ir` 碼庫 `ir.send_file`／`ir.list_dir`／`ir.selftest`、紅外線占空比 70%、學習存原始波形回放、學習／發射紅燈、SD rename 覆蓋與 NVS 優先修正）。使用 ESP-IDF v6.0.3 建置，設定檔 `esp32/devices/sdkconfig.muse-xiaobai`；對話、語音辨識與回覆 TTS 全部經 Muse 連線完成，不需要外部伺服器。唯一例外是拍照：圖片無法經 Muse 連線直接回傳，`camera.capture` 會把 JPEG 上傳到你自己的外部伺服器照片閘道（在私人設定填 `CONFIG_MUSE_XIAOBAI_PHOTO_URL` 與 token，閘道回傳存檔路徑）；不填網址則拍照上傳會失敗，其他功能不受影響。裝置提示音（「等我一下」）同理可選填 `CONFIG_MUSE_TTS_URL`，不填就沒有提示音。
 
 ## English
 
@@ -37,7 +45,7 @@ conversation and TTS go through Muse).
 
 ## 日本語
 
-**M5Stack Stack-chan（シャオバイ）Muse ファームウェア** — M5Stack Stack-chan K151（ESP32-S3）を Muse ガジェットにします：画面タップで起動、台湾華語（繁体字中国語）での連続会話、アニメーション表情とリップシンク、頭部2軸移動、カメラ撮影（撮影時は画面をフリーズしてプレビュー）、赤外線リモコン（Panasonic エアコンプロトコル＋学習、コードは SD カードに保存）、音声と字幕の同期再生（終了フラグで次のターンへ即移行）。Meta の muse-gadget-sdk のフォークで、シャオバイの変更は `m5stack-stackchan` ブランチにあります。ESP-IDF v6.0.3 でビルドし、設定は `esp32/devices/sdkconfig.muse-xiaobai` を使用。会話・音声認識・返信 TTS はすべて Muse 接続経由で、外部サーバーは不要です。唯一の例外はカメラ撮影です：画像は Muse 接続で直接返せないため、`camera.capture` は JPEG を各自の photo gateway にアップロードします（プライベート設定に `CONFIG_MUSE_XIAOBAI_PHOTO_URL` とトークンを記入、gateway が保存パスを返します）。空欄の場合、写真アップロードだけ失敗し、他の機能は動作します。デバイス側のプロンプト音声（「お待ちください」）も任意で `CONFIG_MUSE_TTS_URL` を使用し、空欄なら無音です。
+**M5Stack Stack-chan（シャオバイ）Muse ファームウェア** — M5Stack Stack-chan K151（ESP32-S3）を Muse ガジェットにします：画面を軽くタップして会話開始（長押し不要、ウェイクワードなし）、台湾華語（繁体字中国語）での連続マルチターン会話、30 秒アイドルでスタンバイ、アニメーション表情とリップシンク、頭部2軸移動、カメラ撮影（撮影時は画面をフリーズしてプレビュー）、赤外線リモコン（Panasonic エアコンプロトコル＋学習、SD カードのコードライブラリは [`ir-library/`](ir-library/)；⚠️ 赤外線の到達距離は約 1.2 m 以内。遊びには使えますが実用的ではなく、本物のリモコンの代わりにはなりません）、音声と字幕の同期再生（終了フラグで次のターンへ即移行）。アーキテクチャと対話フローは [`docs/xiaobai-architecture.md`](docs/xiaobai-architecture.md) を参照。Meta の muse-gadget-sdk のフォークで、シャオバイの変更は `m5stack-stackchan` ブランチにあります。最新ソースは v2.27（SD `.ir` ライブラリ `ir.send_file`／`ir.list_dir`／`ir.selftest`、赤外線デューティ 70%、生波形リプレイ、学習／送信時の赤色 LED、SD rename 上書きと NVS 優先の修正）。ESP-IDF v6.0.3 でビルドし、設定は `esp32/devices/sdkconfig.muse-xiaobai` を使用。会話・音声認識・返信 TTS はすべて Muse 接続経由で、外部サーバーは不要です。唯一の例外はカメラ撮影です：画像は Muse 接続で直接返せないため、`camera.capture` は JPEG を各自の外部サーバー上の写真ゲートウェイにアップロードします（プライベート設定に `CONFIG_MUSE_XIAOBAI_PHOTO_URL` とトークンを記入、ゲートウェイが保存パスを返します）。空欄の場合、写真アップロードだけ失敗し、他の機能は動作します。デバイス側のプロンプト音声（「お待ちください」）も任意で `CONFIG_MUSE_TTS_URL` を使用し、空欄なら無音です。
 
 ---
 
